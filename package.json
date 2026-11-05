@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.5",
-    "@fastify/cors": "^11.4.0",
+    "@fastify/cors": "^11.4.1",
     "@fastify/multipart": "^10.1.7",
     "@google/genai": "^2.32.0",
     "@upstash/redis": "^1.41.0",
