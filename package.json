@@ -49,7 +49,7 @@
     "concurrently": "^10.0.7",
     "jsdom": "^31.0.0",
     "postcss": "^8.5.32",
-    "purgecss": "^9.0.0",
+    "purgecss": "^9.1.0",
     "tailwindcss": "^4.3.5",
     "terser": "^5.51.2",
     "typescript": "^7.0.2",
