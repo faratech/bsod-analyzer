@@ -30,7 +30,7 @@
     "@fastify/cookie": "^11.1.5",
     "@fastify/cors": "^11.4.3",
     "@fastify/multipart": "^10.1.9",
-    "@google/genai": "^3.7.0",
+    "@google/genai": "^3.8.0",
     "@upstash/redis": "^1.41.1",
     "dotenv": "^18.0.10",
     "fastify": "^5.12.8",
