@@ -1,230 +1,133 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import Mascot from './Mascot';
+import { ACTS, type ActId } from '../utils/mascotActs';
+import { LONG_WAIT_ACT, chooseAct, type ScanStage } from '../utils/mascotPicks';
 
 interface AnalysisProgressProps {
     stage: 'uploading' | 'queued' | 'processing' | 'downloading' | 'analyzing' | 'complete';
     message?: string;
     startTime?: number;
     percentage?: number;
+    // How the report came out (utils/mascotReaction.ts): his reaction when the scan finishes.
+    reaction?: ActId;
 }
 
-const funFacts = [
-    "The first Blue Screen of Death appeared in Windows 1.0 in 1985.",
-    "BSOD errors are also called 'Stop Errors' or 'Bug Checks' in technical documentation.",
-    "Windows 8 introduced a simplified, friendlier BSOD with a sad face emoticon :(",
-    "The most common BSOD error is caused by faulty or incompatible drivers.",
-    "Microsoft calls the BSOD internally a 'Blue Screen of Doom'.",
-    "WinDBG is the same tool Microsoft engineers use to debug Windows itself.",
-    "A kernel dump contains a snapshot of all memory at the moment of the crash.",
-    "The Windows kernel handles over 400 different types of bug check codes.",
-    "IRQL_NOT_LESS_OR_EQUAL is one of the most common BSOD error codes.",
-    "Memory dumps can reveal exactly which driver instruction caused the crash.",
-    "Professional crash analysis can take hours - our AI does it in seconds!",
-    "The :( sad face on modern BSODs is actually a Unicode character.",
-    "Windows 11 added a QR code to BSODs for easier troubleshooting.",
-    "Minidumps are typically only 256KB but contain crucial crash data.",
-    "Full memory dumps can be several gigabytes in size.",
+const FACTS = [
+    'WinDBG is the debugger Microsoft engineers use to investigate Windows crashes.',
+    'Minidumps are only a few hundred KB, yet they record the stop code, stack and loaded drivers.',
+    'A kernel dump is a snapshot of kernel memory at the moment Windows crashed.',
+    'IRQL_NOT_LESS_OR_EQUAL usually means a driver touched memory it should not have.',
 ];
 
-const stageInfo: Record<string, { icon: string; title: string; description: string }> = {
-    uploading: {
-        icon: '📤',
-        title: 'Uploading Dump File',
-        description: 'Securely transferring your crash dump to the analysis server...'
-    },
-    queued: {
-        icon: '⏳',
-        title: 'Queued for Analysis',
-        description: 'Your file is in the queue and will be processed shortly...'
-    },
-    processing: {
-        icon: '🔬',
-        title: 'WinDBG Analysis in Progress',
-        description: 'Running professional debugging commands on your crash dump...'
-    },
-    downloading: {
-        icon: '📥',
-        title: 'Downloading Results',
-        description: 'Retrieving the detailed analysis from WinDBG...'
-    },
-    analyzing: {
-        icon: '🤖',
-        title: 'AI Analysis',
-        description: 'Our AI is interpreting the crash data for you...'
-    },
-    complete: {
-        icon: '✅',
-        title: 'Analysis Complete',
-        description: 'Your crash analysis is ready!'
-    }
-};
+// The first five rows are the steps beside the grid (cmd is what the active step shows);
+// maxSeconds is a stage's own budget for the "taking longer" note, log is the typing log
+// in the corner of the grid. What the mascot does is picked in utils/mascotPicks.ts.
+const STAGES = [
+    { key: 'uploading', title: 'Uploading Dump File', description: 'Securely transferring your crash dump to the analysis server...', label: 'Upload', cmd: 'sending dump...', typical: 'typically 5–15 seconds', maxSeconds: 15, log: ['sending dump.dmp', 'to the analysis server', 'keep this tab open'] },
+    { key: 'queued', title: 'Queued for Analysis', description: 'Your file is in the queue and will be processed shortly...', label: 'Queue', cmd: 'waiting for a debugger', typical: 'usually under a minute', maxSeconds: 60, log: ['waiting for a free debugger', 'you are in the queue', 'this page updates itself'] },
+    { key: 'processing', title: 'WinDBG Analysis in Progress', description: 'Running professional debugging commands on your crash dump...', label: 'WinDBG', cmd: 'kd> !analyze -v', typical: 'usually 30–90 seconds', maxSeconds: 90, log: ['kd> !analyze -v', 'kd> lm', 'kd> k'] },
+    { key: 'downloading', title: 'Downloading Results', description: 'Retrieving the detailed analysis from WinDBG...', label: 'Fetch', cmd: 'fetching output', typical: 'a few seconds', maxSeconds: 10, log: ['fetching analysis output', 'receiving the results', 'nearly ready'] },
+    { key: 'analyzing', title: 'AI Analysis', description: 'Our AI is interpreting the crash data for you...', label: 'AI', cmd: 'explaining cause', typical: 'usually 10–30 seconds', maxSeconds: 30, log: ['reading the stack and modules', 'weighing likely causes', 'drafting fixes'] },
+    { key: 'complete', title: 'Analysis Complete', description: 'Your crash analysis is ready!', label: '', cmd: '', typical: '', maxSeconds: 0, log: ['analysis complete', 'report ready', 'scroll for the details'] },
+];
 
-const timeEstimates: Record<string, { typical: string; maxSeconds: number }> = {
-    uploading: { typical: 'typically 5\u201315 seconds', maxSeconds: 15 },
-    queued: { typical: 'usually under a minute', maxSeconds: 60 },
-    processing: { typical: 'usually 30\u201390 seconds', maxSeconds: 90 },
-    downloading: { typical: 'a few seconds', maxSeconds: 10 },
-    analyzing: { typical: 'usually 10\u201330 seconds', maxSeconds: 30 },
-    complete: { typical: '', maxSeconds: 0 },
-};
+// A stage running twice as long as usual: he naps, and the bubble keeps him company.
+const SLOW = ['this one is a big one', 'hang in there!'];
 
-const AnalysisProgress: React.FC<AnalysisProgressProps> = ({ stage, message, startTime, percentage }) => {
-    const [currentFact, setCurrentFact] = useState(0);
-    const [elapsedTime, setElapsedTime] = useState(0);
-    const [dots, setDots] = useState('');
+// Drops a trailing elapsed counter: `— 40s elapsed` or `(40s)`.
+const ELAPSED_SUFFIX = /\s*(?:—\s*\d+s elapsed|\(\d+s\))\s*$/;
 
-    // Rotate fun facts every 8 seconds
+// Twelve particles; the stage decides what they do.
+const FX = Array.from({ length: 12 }, (_, i) => (
+    <b key={i} style={{ left: `${6 + ((i * 37) % 88)}%`, top: `${12 + ((i * 53) % 70)}%`, animationDelay: `-${((i * 0.61) % 6.5).toFixed(2)}s` }} />
+));
+
+const AnalysisProgress: React.FC<AnalysisProgressProps> = ({ stage, message, startTime, percentage, reaction }) => {
+    const [, tick] = useState(0);
     useEffect(() => {
-        const interval = setInterval(() => {
-            setCurrentFact(prev => (prev + 1) % funFacts.length);
-        }, 8000);
-        return () => clearInterval(interval);
+        const id = setInterval(() => tick(n => n + 1), 1000);
+        return () => clearInterval(id);
     }, []);
 
-    // Update elapsed time
-    useEffect(() => {
-        if (!startTime) return;
-        const interval = setInterval(() => {
-            setElapsedTime(Math.floor((Date.now() - startTime) / 1000));
-        }, 1000);
-        return () => clearInterval(interval);
-    }, [startTime]);
+    // "Taking longer" compares the time in this stage with its own budget; the
+    // clock shows the whole run and stops once complete.
+    const stageStart = useRef(Date.now());
+    const endTime = useRef(0);
+    useEffect(() => { stageStart.current = Date.now(); }, [stage]);
+    if (stage === 'complete' && !endTime.current) endTime.current = Date.now();
+    const elapsed = startTime ? Math.floor(((endTime.current || Date.now()) - startTime) / 1000) : 0;
 
-    // Animate dots
-    useEffect(() => {
-        const interval = setInterval(() => {
-            setDots(prev => prev.length >= 3 ? '' : prev + '.');
-        }, 500);
-        return () => clearInterval(interval);
-    }, []);
+    const idx = STAGES.findIndex(s => s.key === stage);
+    const info = STAGES[idx] || STAGES[2];
+    const done = stage === 'complete';
+    const isTakingLong = info.maxSeconds > 0 && (Date.now() - stageStart.current) / 1000 > info.maxSeconds * 2;
+    // WinDBG fell back to local analysis: the message becomes a notice and its step is skipped.
+    const fallback = /unavailable/.test(message || '');
+    const description = fallback ? info.description
+        : stage === 'uploading' && percentage !== undefined ? `Uploading... ${percentage}%` : message || info.description;
+    const bar = done ? 100 : ((idx + (stage === 'uploading' ? (percentage ?? 0) * 0.009 : 0.4)) / 5) * 100;
+    const fact = Math.floor(elapsed / 8) % FACTS.length;
+    // One act per stage, picked when the stage first shows and never the previous scan's (utils/mascotPicks.ts).
+    const picks = useRef<Partial<Record<string, ActId>>>({});
+    if (!done && !picks.current[stage]) picks.current[stage] = chooseAct(stage as ScanStage);
+    const act: ActId = done ? (reaction ?? 'unsure') : isTakingLong ? LONG_WAIT_ACT : picks.current[stage]!;
+    const thoughts = isTakingLong ? [ACTS[act].says, ...SLOW] : [ACTS[act].says];
 
-    const formatTime = (seconds: number): string => {
-        const mins = Math.floor(seconds / 60);
-        const secs = seconds % 60;
-        return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-    };
-
-    const info = stageInfo[stage] || stageInfo.processing;
-    const stageOrder = ['uploading', 'queued', 'processing', 'downloading', 'analyzing', 'complete'];
-    const currentStageIndex = stageOrder.indexOf(stage);
-
-    const estimate = timeEstimates[stage];
-    const isTakingLong = estimate && estimate.maxSeconds > 0 && elapsedTime > estimate.maxSeconds * 2;
-    const timeEstimateText = isTakingLong
-        ? 'Taking longer than usual...'
-        : estimate?.typical || '';
-
-    // For uploading stage, show percentage in the description
-    const displayMessage = stage === 'uploading' && percentage !== undefined
-        ? `Uploading... ${percentage}%`
-        : message || info.description;
+    // Assistive technology hears the stage and its message, without the
+    // elapsed counter the queued messages end in, which changes on every poll
+    // (#311).
+    const announced = (message || '').replace(ELAPSED_SUFFIX, '').trim() || info.description;
 
     return (
-        <div className="analysis-progress-container">
-            <div className="analysis-progress-card">
-                {/* Animated background */}
-                <div className="progress-bg-animation"></div>
+        <section className="progress" data-s={stage} data-slow={isTakingLong || undefined} aria-label="Analysis progress">
+            <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{info.title}. {announced}</div>
+            <div className="progress-bar" aria-hidden="true"><i style={{ width: `${bar}%` }} /></div>
+            <i key={stage} className="progress-flash" aria-hidden="true" />
 
-                {/* Main icon with pulse animation */}
-                <div className="progress-icon-container">
-                    <div className="progress-icon-pulse"></div>
-                    <div className="progress-icon-pulse delay-1"></div>
-                    <div className="progress-icon-pulse delay-2"></div>
-                    <span className="progress-icon">{info.icon}</span>
+            <div className="progress-head">
+                <div>
+                    <h3 className="progress-title">{info.title}</h3>
+                    <p className="progress-description">{description}</p>
+                    {fallback && <p className="progress-notice">{message}</p>}
                 </div>
-
-                {/* Stage title */}
-                <h3 className="progress-title">{info.title}{dots}</h3>
-                <p className="progress-description">{displayMessage}</p>
-
-                {/* Fallback warning */}
-                {message && message.includes('unavailable') && (
-                    <div style={{
-                        backgroundColor: 'rgba(245, 158, 11, 0.15)',
-                        border: '1px solid #f59e0b',
-                        borderRadius: '0.375rem',
-                        padding: '0.5rem 0.75rem',
-                        marginTop: '0.5rem',
-                        fontSize: '0.8rem',
-                        color: '#f59e0b',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '0.5rem'
-                    }}>
-                        <span style={{fontSize: '1rem'}}>&#x26A0;</span>
-                        {message}
-                    </div>
-                )}
-
-                {/* Progress stages indicator */}
-                <div className="progress-stages">
-                    {stageOrder.slice(0, -1).map((s, index) => (
-                        <div key={s} className="progress-stage-item">
-                            <div className={`progress-stage-dot ${index < currentStageIndex ? 'completed' : index === currentStageIndex ? 'active' : ''}`}>
-                                {index < currentStageIndex && '✓'}
-                            </div>
-                            {index < stageOrder.length - 2 && (
-                                <div className={`progress-stage-line ${index < currentStageIndex ? 'completed' : ''}`}></div>
-                            )}
-                        </div>
-                    ))}
-                </div>
-                <div className="progress-stage-labels">
-                    <span>Upload</span>
-                    <span>Queue</span>
-                    <span>WinDBG</span>
-                    <span>Download</span>
-                    <span>AI</span>
-                </div>
-
-                {/* Elapsed time with estimate */}
                 {startTime && (
                     <div className="progress-time">
-                        <span className="time-icon">⏱️</span>
-                        <span>
-                            Elapsed: {formatTime(elapsedTime)}
-                            {timeEstimateText && <span style={{color: 'var(--text-tertiary)', marginLeft: '0.5rem'}}>({timeEstimateText})</span>}
-                        </span>
+                        <span className="progress-cap">Elapsed:</span> <b>{elapsed >= 60 ? `${Math.floor(elapsed / 60)}m ${elapsed % 60}s` : `${elapsed}s`}</b>
+                        {!done && <small className={isTakingLong ? 'warn' : undefined}>{isTakingLong ? 'Taking longer than usual...' : info.typical}</small>}
                     </div>
                 )}
+            </div>
 
-                {/* Animated loading bar */}
-                <div className="progress-bar-container">
-                    <div className="progress-bar-track">
-                        {stage === 'uploading' && percentage !== undefined ? (
-                            <div
-                                className="progress-bar-fill"
-                                style={{
-                                    width: `${percentage}%`,
-                                    animation: 'none',
-                                    transition: 'width 0.3s ease'
-                                }}
-                            ></div>
-                        ) : (
-                            <>
-                                <div className="progress-bar-fill"></div>
-                                <div className="progress-bar-shimmer"></div>
-                            </>
-                        )}
-                    </div>
+            <div className="progress-body">
+                <div className="progress-mem" aria-hidden="true">
+                    <div className="progress-cells"><i style={{ '--p': (percentage ?? 0) / 100 } as React.CSSProperties} /></div>
+                    <div className="progress-fx">{FX}</div>
+                    <div className="progress-log">{info.log.map(line => <span key={line}>{line}</span>)}</div>
                 </div>
-
-                {/* Fun fact */}
-                <div className="progress-fun-fact">
-                    <div className="fun-fact-icon">💡</div>
-                    <div className="fun-fact-content">
-                        <span className="fun-fact-label">Did you know?</span>
-                        <p className="fun-fact-text">{funFacts[currentFact]}</p>
+                <div className="progress-side">
+                    <div className="progress-fw" aria-hidden="true">
+                        <div className="progress-mascot"><Mascot act={act} /></div>
+                        <div className="progress-think" key={`${act}${isTakingLong}`}>{thoughts.map(t => <span key={t}>{t}</span>)}</div>
                     </div>
-                </div>
-
-                {/* Floating particles animation */}
-                <div className="floating-particles">
-                    {[...Array(6)].map((_, i) => (
-                        <div key={i} className={`particle particle-${i + 1}`}></div>
-                    ))}
+                    <ol className="progress-steps">
+                        {STAGES.slice(0, 5).map((s, i) => (
+                            <li key={s.key} className="progress-step" data-state={fallback && i === 2 ? 'skip' : done || i < idx ? 'done' : i === idx ? 'active' : 'pending'}>
+                                <span className="progress-node" />
+                                <span className="progress-txt">
+                                    <span className="progress-label">{s.label}</span>
+                                    <span className="progress-cmd">{fallback && i === 2 ? 'skipped · unavailable' : s.cmd}</span>
+                                </span>
+                            </li>
+                        ))}
+                    </ol>
                 </div>
             </div>
-        </div>
+
+            <div className="progress-fact">
+                <b>Did you know?</b>
+                <p key={fact}>{FACTS[fact]}</p>
+            </div>
+        </section>
     );
 };
 

@@ -19,7 +19,23 @@ export function hasTurnstileHint(): boolean {
     .some(cookie => cookie.trim().startsWith('bsod_turnstile_verified=true'));
 }
 
+// Bumped whenever the session the client holds may have changed identity: a
+// newly minted session (Turnstile verification, forum SSO exchange) or a
+// cleared one. File handles are signed for the session that uploaded the dump,
+// so a kept WinDBG result is reusable only within one generation (#341).
+let sessionGeneration = 0;
+
+export function getSessionGeneration(): number {
+  return sessionGeneration;
+}
+
+// Call when the server answered with a new session cookie (new session id).
+export function noteNewSession(): void {
+  sessionGeneration++;
+}
+
 export function clearSessionState(notify: boolean = true): void {
+  sessionGeneration++;
   sessionInitialized = false;
   lastRefreshTime = 0;
   clearTurnstileHintCookie();
@@ -140,9 +156,16 @@ async function refreshSession(): Promise<boolean> {
       return true;
     }
 
-    // Session invalid - mark for re-initialization
-    clearSessionState();
-    return false;
+    // Only a 401 means the session is gone. A 429 from the shared auth
+    // limiter or a transient 5xx says nothing about the session, and
+    // invalidating on it aborted the in-flight analysis and sent the user
+    // back to the security check.
+    if (response.status === 401) {
+      clearSessionState();
+      return false;
+    }
+    console.warn('[Session] Refresh skipped after transient failure:', response.status);
+    return true;
   } catch {
     // Network error - don't invalidate session, just skip refresh
     return true;

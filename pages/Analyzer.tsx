@@ -1,5 +1,5 @@
 declare const __BUILD_VERSION__: string;
-import React, { useState, useCallback, useEffect, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { DumpFile, FileStatus } from '../types';
 import FileUploader from '../components/FileUploader';
 import DataUseAgreement from '../components/DataUseAgreement';
@@ -7,7 +7,11 @@ import FilePreview from '../components/FilePreview';
 import ErrorAlert from '../components/ErrorAlert';
 import AnalysisResults from '../components/AnalysisResults';
 import AnalysisProgress from '../components/AnalysisProgress';
-import { AnalyzeIcon } from '../components/Icons';
+import AnalysisCompletionAnnouncer from '../components/AnalysisCompletionAnnouncer';
+import { AnalyzeIcon, WandIcon } from '../components/Icons';
+import BsodAiChat from '../components/BsodAiChat';
+import { reactionFor } from '../utils/mascotReaction';
+import { getBsodAiStatus } from '../services/bsodAiService';
 import SEO from '../components/SEO';
 import StructuredData from '../components/StructuredData';
 import { SITE_URL, IMAGES, IDS } from '../constants/structuredData';
@@ -16,6 +20,8 @@ import { useFileProcessor } from '../hooks/useFileProcessor';
 import { useAnalysis } from '../hooks/useAnalysis';
 import { VerticalAd, InFeedAd } from '../components/AdSense';
 import { DisplayAdSafe, SafeAd } from '../components/AdSenseWithSizeCheck';
+import { countBatchFiles } from '../utils/fileValidation';
+import { getReportFacts } from '../utils/reportFacts';
 import { initializeSession, onSessionInvalid, startSessionRefresh, stopSessionRefresh } from '../utils/sessionManager';
 
 const Analyzer: React.FC = () => {
@@ -29,6 +35,8 @@ const Analyzer: React.FC = () => {
     // Data-use terms (checked by default); unchecked disables uploading and analysis.
     const [dataUseAccepted, setDataUseAccepted] = useState(true);
     const [, setSessionReady] = useState(false);
+    // Focus target once Remove / Clear finished leaves no result (#379).
+    const pageHeadingRef = useRef<HTMLHeadingElement>(null);
 
     // Initialize session on component mount
     useEffect(() => {
@@ -60,8 +68,12 @@ const Analyzer: React.FC = () => {
         return unsubscribe;
     }, []);
 
+    // Files waiting for or under analysis: the 10-file cap is per batch, so
+    // finished results stay on the page without blocking new files (#370).
+    const batchFileCount = countBatchFiles(dumpFiles);
+
     const handleFilesAdded = useCallback(async (acceptedFiles: File[]) => {
-        const newDumpFiles = await processFiles(acceptedFiles, dumpFiles.length, trackFileUpload);
+        const newDumpFiles = await processFiles(acceptedFiles, batchFileCount, trackFileUpload);
         if (newDumpFiles.length > 0) {
             setFileProgress(prev => {
                 const next = { ...prev };
@@ -72,7 +84,7 @@ const Analyzer: React.FC = () => {
             });
         }
         setDumpFiles(prevFiles => addFilesToState(newDumpFiles, prevFiles));
-    }, [processFiles, addFilesToState, trackFileUpload, dumpFiles.length]);
+    }, [processFiles, addFilesToState, trackFileUpload, batchFileCount]);
     
     const handleRemoveFile = useCallback((fileId: string) => {
         setDumpFiles(prevFiles => {
@@ -82,6 +94,17 @@ const Analyzer: React.FC = () => {
                 return next;
             });
             return prevFiles.filter(file => file.id !== fileId);
+        });
+    }, []);
+
+    // Drops every analyzed or failed result. Each DumpFile carries its report
+    // and any WinDBG result kept for a retry (#331), so dropping it frees them.
+    const handleClearFinished = useCallback(() => {
+        setDumpFiles(prevFiles => {
+            const kept = prevFiles.filter(df => df.status === FileStatus.PENDING || df.status === FileStatus.ANALYZING);
+            const keptIds = new Set(kept.map(df => df.id));
+            setFileProgress(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => keptIds.has(id))));
+            return kept;
         });
     }, []);
 
@@ -109,11 +132,14 @@ const Analyzer: React.FC = () => {
     };
     
     const handleRetry = useCallback((fileId: string) => {
+        // Same gate as Analyze: without the data-use terms the upload is
+        // refused with 428 after consuming rate-limit slots (#236).
+        if (!dataUseAccepted) return;
         retryFile(fileId, dumpFiles, setDumpFiles, {
             trackAnalysisStart,
             trackAnalysisComplete
         });
-    }, [dumpFiles, retryFile, trackAnalysisStart, trackAnalysisComplete]);
+    }, [dataUseAccepted, dumpFiles, retryFile, trackAnalysisStart, trackAnalysisComplete]);
 
     const pendingFilesCount = dumpFiles.filter(df => df.status === FileStatus.PENDING).length;
     // Stable identity so AnalysisResults' memo is not defeated by a fresh
@@ -122,6 +148,71 @@ const Analyzer: React.FC = () => {
         () => dumpFiles.filter(df => df.status !== FileStatus.PENDING),
         [dumpFiles]
     );
+
+    const analyzedCount = useMemo(
+        () => dumpFiles.filter(df => df.status === FileStatus.ANALYZED).length,
+        [dumpFiles]
+    );
+
+    // During a run the page is one viewport: the uploader hides and the progress
+    // card fills the space under the ad. A run that produced a report keeps the
+    // finished card for a moment, then it gives way to a summary strip above the
+    // results until the visitor asks to analyze another file. `finishing` is set
+    // while rendering so the card never unmounts between the run and the hold.
+    const [finishing, setFinishing] = useState(false);
+    const [summaryOpen, setSummaryOpen] = useState(false);
+    // BSOD AI: the wand in the summary strip opens the chat; closed by default.
+    const [aiEnabled, setAiEnabled] = useState(false);
+    const [aiOpen, setAiOpen] = useState(false);
+    const wandRef = useRef<HTMLButtonElement>(null);
+    const [wasAnalyzing, setWasAnalyzing] = useState(false);
+    const analyzedBefore = useRef(0);
+    const runIds = useRef<string[]>([]);
+    if (isAnalyzing !== wasAnalyzing) {
+        setWasAnalyzing(isAnalyzing);
+        if (isAnalyzing) {
+            analyzedBefore.current = analyzedCount;
+            setSummaryOpen(false);
+            setAiOpen(false);
+        }
+        setFinishing(!isAnalyzing && !error && analyzedCount > analyzedBefore.current);
+    }
+    useEffect(() => {
+        if (!finishing) return;
+        const timer = setTimeout(() => { setFinishing(false); setSummaryOpen(true); }, 2800);
+        return () => clearTimeout(timer);
+    }, [finishing]);
+
+    useEffect(() => {
+        if (!summaryOpen) return;
+        let cancelled = false;
+        getBsodAiStatus().then(status => { if (!cancelled) setAiEnabled(status.enabled); });
+        return () => { cancelled = true; };
+    }, [summaryOpen]);
+
+    const live = Boolean((isAnalyzing && progress) || finishing);
+    const startTime = useRef(0);
+    if (progress) startTime.current = progress.startTime;
+    const analyzing = dumpFiles.filter(df => df.status === FileStatus.ANALYZING);
+    if (analyzing.length) runIds.current = analyzing.map(df => df.id);
+    const fresh = dumpFiles.filter(df => runIds.current.includes(df.id) && df.status === FileStatus.ANALYZED);
+    const facts = summaryOpen && fresh.length === 1 ? getReportFacts(fresh[0]) : null;
+    const wasLive = useRef(false);
+    useEffect(() => {
+        if (wasLive.current && !live) {
+            const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            (document.getElementById('analysis-summary') ?? document.getElementById('analysis-results'))?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth' });
+        }
+        wasLive.current = live;
+    }, [live]);
+
+    // The chat sits under the results, which can be far below the wand: bring it into view when it opens.
+    useEffect(() => {
+        if (!aiOpen) return;
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const id = setTimeout(() => document.getElementById('bsod-ai-chat')?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' }), 0);
+        return () => clearTimeout(id);
+    }, [aiOpen]);
 
     const analyzerStructuredData = {
         "@context": "https://schema.org",
@@ -171,15 +262,16 @@ const Analyzer: React.FC = () => {
             />
             <StructuredData data={analyzerStructuredData} />
             <main>
-                <section className="analyzer-hero">
+                <div className={live ? 'analyzer-live' : undefined}>
+                <section className="analyzer-hero" hidden={live || summaryOpen}>
                 <div className="container">
                     <div className="analyzer-header">
-                        <h1>BSOD Dump Analyzer</h1>
+                        <h1 ref={pageHeadingRef} tabIndex={-1}>BSOD Dump Analyzer</h1>
                         <p>Upload your Windows crash dump files for instant AI-powered analysis</p>
                     </div>
 
                     <div className="analyzer-upload-section">
-                        <FileUploader onFilesAdded={handleFilesAdded} currentFileCount={dumpFiles.length} disabled={!dataUseAccepted} />
+                        <FileUploader onFilesAdded={handleFilesAdded} currentFileCount={batchFileCount} disabled={!dataUseAccepted} />
                         <DataUseAgreement accepted={dataUseAccepted} onChange={setDataUseAccepted} />
                         
                         {dumpFiles.length > 0 && (
@@ -217,32 +309,63 @@ const Analyzer: React.FC = () => {
             </section>
             
             {/* Ad after upload section */}
-            <DisplayAdSafe 
+            <DisplayAdSafe
                 className="ad-header"
-                style={{ minHeight: '90px' }}
                 minWidth={250}
+                fixed
             />
             
             <div className="container">
+                {summaryOpen && !live && (
+                    <div id="analysis-summary" className="analyzer-summary" role="region" aria-label="Analysis summary">
+                        <span className="progress-node" aria-hidden="true" />
+                        <b>Analysis complete</b>
+                        {facts?.bugcheck && <span><small>Stop code</small>{facts.bugcheck}</span>}
+                        {facts?.culprit && <span><small>Likely cause</small>{facts.culprit}</span>}
+                        {fresh.length > 1 && <span>{fresh.length} reports ready</span>}
+                        {aiEnabled && fresh.length > 0 && (
+                            <button ref={wandRef} className="btn btn-primary" aria-expanded={aiOpen} aria-controls="bsod-ai-chat" onClick={() => setAiOpen(open => !open)}>
+                                <WandIcon /><span style={{ marginLeft: '0.5rem' }}>Ask BSOD AI</span>
+                            </button>
+                        )}
+                        <button className="btn btn-secondary" onClick={() => { setSummaryOpen(false); setAiOpen(false); setTimeout(() => pageHeadingRef.current?.focus(), 0); }}>
+                            Analyze another file
+                        </button>
+                    </div>
+                )}
                 {error && <ErrorAlert error={error} className="mt-2" />}
 
-                {/* Show fancy progress animation during analysis */}
-                {isAnalyzing && progress && (
+                <AnalysisCompletionAnnouncer isAnalyzing={isAnalyzing} analyzedCount={analyzedCount} />
+
+                {live && (
                     <AnalysisProgress
-                        stage={progress.stage}
-                        message={progress.message}
-                        startTime={progress.startTime}
-                        percentage={progress.percentage}
+                        stage={progress?.stage ?? 'complete'}
+                        message={progress?.message}
+                        startTime={startTime.current}
+                        percentage={progress?.percentage}
+                        reaction={reactionFor(fresh[0])}
                     />
                 )}
+            </div>
+            </div>
 
+            <div className="container">
                 <AnalysisResults
                     dumpFiles={analyzedFiles}
                     onRetry={handleRetry}
+                    onRemove={handleRemoveFile}
+                    onClearFinished={handleClearFinished}
+                    emptyFocusRef={pageHeadingRef}
+                    retryDisabled={!dataUseAccepted}
                     showAds={true}
                     AdComponent={InFeedAd}
                 />
-                
+
+                {/* Under the report it is about, not above it: the wand in the summary strip opens it and scrolls here. */}
+                {summaryOpen && !live && aiOpen && fresh.length > 0 && (
+                    <BsodAiChat files={fresh} onClose={() => { setAiOpen(false); setTimeout(() => wandRef.current?.focus(), 0); }} />
+                )}
+
                 {/* Vertical ad on desktop, shown alongside results */}
                 {dumpFiles.some(df => df.status !== FileStatus.PENDING) && (
                     <aside className="desktop-only" style={{
@@ -260,18 +383,19 @@ const Analyzer: React.FC = () => {
             </div>
         </main>
         
-        {/* Sticky ad for mobile - only shows on mobile devices */}
+        {/* Sticky ad for mobile - only shows on mobile devices. Its height
+            (--sticky-ad-height) and the page padding it needs come from
+            styles.css, shown only once the slot is filled (issue #369). */}
         <div className="mobile-only">
             <SafeAd
                 type="display"
                 className="sticky-ad"
-                style={{ maxHeight: '90px' }}
                 minWidth={320}
             />
         </div>
         <div
             suppressHydrationWarning
-            style={{ textAlign: 'center', padding: '0.5rem 0', opacity: 0.3, fontSize: '0.65rem', color: 'var(--text-tertiary)' }}
+            style={{ textAlign: 'center', padding: '0.5rem 0', fontSize: '0.65rem', color: 'var(--text-tertiary)' }}
         >
             {__BUILD_VERSION__}
         </div>
