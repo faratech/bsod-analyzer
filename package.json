@@ -27,7 +27,7 @@
     "optimize-css": "node scripts/purge-css.js --apply"
   },
   "dependencies": {
-    "@fastify/cookie": "^11.1.5",
+    "@fastify/cookie": "^11.1.6",
     "@fastify/cors": "^11.4.3",
     "@fastify/multipart": "^10.1.10",
     "@google/genai": "^3.10.0",
