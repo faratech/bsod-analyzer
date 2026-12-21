@@ -76,7 +76,7 @@ A completed job returns the AI report in `data`, plus `relatedThreads`: up to fi
 
 ## 🔒 Privacy
 
-Analyzing a dump requires keeping **"Use my crash analysis to improve BSOD AI"** checked. We keep analyses to improve the AI and publish only anonymous, aggregate statistics; we never publish dumps or their contents. Details are at [/privacy](https://bsod.windowsforum.com/privacy).
+Analyzing a dump requires keeping **"I agree to the Terms of Use and Privacy Policy"** checked. We keep analyses to improve the AI and publish only anonymous, aggregate statistics; we never publish dumps or their contents. Details are at [/privacy](https://bsod.windowsforum.com/privacy).
 
 ## ☁️ Deployment
 

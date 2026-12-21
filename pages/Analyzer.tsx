@@ -293,7 +293,7 @@ const Analyzer: React.FC = () => {
                                     <button
                                         onClick={handleAnalyze}
                                         disabled={isAnalyzing || pendingFilesCount === 0 || !dataUseAccepted}
-                                        title={dataUseAccepted ? undefined : 'Check "Use my crash analysis to improve BSOD AI" to analyze'}
+                                        title={dataUseAccepted ? undefined : 'Check "I agree to the Terms of Use and Privacy Policy" to analyze'}
                                         className="btn btn-primary"
                                     >
                                         <AnalyzeIcon />

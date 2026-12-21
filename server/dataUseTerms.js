@@ -9,6 +9,6 @@ export function requireDataUseTerms(req, res, next) {
   return res.status(428).json({
     success: false,
     code: DATA_USE_TERMS_REQUIRED,
-    error: 'To analyze dumps, keep "Use my crash analysis to improve BSOD AI" checked on the analyzer page (reload the page if you already have).'
+    error: 'To analyze dumps, keep "I agree to the Terms of Use and Privacy Policy" checked on the analyzer page (reload the page if you already have).'
   });
 }

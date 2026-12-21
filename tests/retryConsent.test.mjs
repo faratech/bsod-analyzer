@@ -98,7 +98,7 @@ test('Retry is disabled and inert while the data-use box is unchecked (#236)', a
   const button = retryButton(container);
   assert.ok(button, 'Retry button rendered');
   assert.equal(button.disabled, true);
-  assert.match(button.getAttribute('title') || '', /Use my crash analysis to improve BSOD AI/);
+  assert.match(button.getAttribute('title') || '', /I agree to the Terms of Use and Privacy Policy/);
   await harness.act(async () => { button.click(); });
   assert.deepEqual(retried, []);
   await unmount();
