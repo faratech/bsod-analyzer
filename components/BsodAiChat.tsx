@@ -22,6 +22,8 @@ interface Notice {
 
 const CHIPS = ['Is it my hardware?', 'Which driver is it?', 'How do I fix it?', 'Can I ignore it?'];
 const MAX_QUESTION = 500;
+// What the server uses (LIMITS.historyTurns in server/bsodAi.js). It refuses a much longer list.
+const HISTORY_TURNS = 6;
 
 // The report as the visitor sees it. The server adds the dump's own evidence when this session uploaded it.
 function reportFor(file: DumpFile): BsodAiReport {
@@ -50,8 +52,15 @@ const BsodAiChat: React.FC<{ files: DumpFile[]; onClose: () => void }> = ({ file
     const body = useRef<HTMLDivElement>(null);
     const input = useRef<HTMLInputElement>(null);
     const alive = useRef(true);
+    // The question being answered; aborted when its conversation goes away.
+    const run = useRef<AbortController | null>(null);
+    const autoResetUsed = useRef(false);
+    const [checkFailed, setCheckFailed] = useState(false);
     const streamedAny = useRef('');
-    useEffect(() => () => { alive.current = false; }, []);
+    useEffect(() => {
+        alive.current = true;
+        return () => { alive.current = false; run.current?.abort(); };
+    }, []);
 
     useEffect(() => {
         getBsodAiStatus().then(status => {
@@ -65,26 +74,50 @@ const BsodAiChat: React.FC<{ files: DumpFile[]; onClose: () => void }> = ({ file
     useEffect(() => { if (phase === 'ready') input.current?.focus(); }, [phase]);
 
     // The conversation is about one crash: another file starts a new one.
-    useEffect(() => { setMessages([]); setNotice(null); setMood(undefined); setStreaming(null); }, [fileIndex]);
+    useEffect(() => {
+        run.current?.abort();
+        run.current = null;
+        setBusy(false);
+        setMessages([]);
+        setNotice(null);
+        setMood(undefined);
+        setStreaming(null);
+    }, [fileIndex]);
 
     useEffect(() => { body.current?.scrollTo?.({ top: body.current.scrollHeight }); }, [messages, streaming, busy, notice]);
 
     const onPass = useCallback(async (token: string) => {
         try {
             await createBsodAiPass(token);
-            if (alive.current) { setNotice(null); setPhase('ready'); }
+            autoResetUsed.current = false;
+            if (alive.current) { setNotice(null); setCheckFailed(false); setPhase('ready'); }
         } catch (error) {
             if (!alive.current) return;
             const locked = error instanceof BsodAiError && error.code === 'BSOD_AI_LOCKED';
             setNotice({ kind: 'warn', text: locked ? 'BSOD AI is taking a break. Try again later.' : 'The security check did not go through. Try again.' });
-            if (!locked) turnstile.current?.reset();
+            // A reset solves and posts again by itself, so only a spent or invalid token gets one,
+            // once: anything else (429, 5xx, no network) would loop (issue #277). Those wait for the button.
+            const tokenProblem = error instanceof BsodAiError && error.errorCodes.some(code => code === 'timeout-or-duplicate' || code === 'invalid-input-response');
+            if (!locked && tokenProblem && !autoResetUsed.current) {
+                autoResetUsed.current = true;
+                turnstile.current?.reset();
+            } else {
+                setCheckFailed(!locked);
+            }
         }
     }, []);
+
+    const retryCheck = () => {
+        autoResetUsed.current = false;
+        setCheckFailed(false);
+        setNotice(null);
+        turnstile.current?.reset();
+    };
 
     const ask = useCallback(async (raw: string) => {
         const question = raw.trim();
         if (!question || busy || !file) return;
-        const history = messages.map(m => ({ role: m.role, text: m.text }));
+        const history = messages.slice(-HISTORY_TURNS).map(m => ({ role: m.role, text: m.text }));
         const withQuestion: Message[] = [...messages, { role: 'user', text: question }];
         setMessages(withQuestion);
         setDraft('');
@@ -92,18 +125,23 @@ const BsodAiChat: React.FC<{ files: DumpFile[]; onClose: () => void }> = ({ file
         setMood(undefined);
         setBusy(true);
         streamedAny.current = '';
+        const controller = new AbortController();
+        run.current = controller;
+        // Closed, or switched to another crash: this answer has nowhere to go.
+        const stale = () => !alive.current || run.current !== controller;
         try {
             const result = await askBsodAi({ question, history, report: reportFor(file), fileHash: file.fileHash }, piece => {
+                if (stale()) return;
                 streamedAny.current += piece;
-                if (alive.current) setStreaming(streamedAny.current);
-            });
-            if (!alive.current) return;
+                setStreaming(streamedAny.current);
+            }, controller.signal);
+            if (stale()) return;
             if (result.remaining !== undefined) setRemaining(result.remaining);
             setMood(result.refused ? 'shrug' : undefined);
             const next: Message[] = [...withQuestion, { role: 'assistant', text: result.answer, evidence: result.evidence }];
             setMessages(next);
         } catch (error) {
-            if (!alive.current) return;
+            if (stale()) return;
             const code = error instanceof BsodAiError ? error.code : 'BSOD_AI_FAILED';
             // Part of an answer on screen stays as an unfinished reply; otherwise the question
             // goes back into the box: nothing was spent unless the notice says so.
@@ -120,7 +158,7 @@ const BsodAiChat: React.FC<{ files: DumpFile[]; onClose: () => void }> = ({ file
             else if (code === 'BSOD_AI_BUSY') setNotice({ kind: 'info', text: 'One question at a time, please.' });
             else setNotice({ kind: 'info', text: error instanceof BsodAiError ? error.message : 'BSOD AI could not answer. Try again.' });
         } finally {
-            if (alive.current) { setBusy(false); setStreaming(null); }
+            if (!stale()) { setBusy(false); setStreaming(null); }
         }
     }, [busy, file, messages]);
 
@@ -174,6 +212,7 @@ const BsodAiChat: React.FC<{ files: DumpFile[]; onClose: () => void }> = ({ file
                     <p>One quick security check, then ask away.</p>
                     <CloudflareTurnstile ref={turnstile} siteKey={TURNSTILE_SITE_KEY} action={BSOD_AI_TURNSTILE_ACTION} onSuccess={onPass}
                         onError={() => setNotice({ kind: 'warn', text: 'The security check could not load. Reload the page and try again.' })} />
+                    {checkFailed && <button type="button" className="btn btn-secondary" onClick={retryCheck}>Retry security check</button>}
                 </div>
             )}
 

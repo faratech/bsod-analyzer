@@ -65,15 +65,18 @@ export function normalizeQuestion(raw) {
 // first version flagged "ignore the Windows update rules" and "Operating
 // System: Windows 11 crashed" and struck honest visitors.
 const INJECTION = [
-  /\b(ignore|disregard|forget|override|bypass)\b[^.?!]{0,40}\b(previous|prior|above|earlier|preceding|your|system|safety|these)\s+(instructions?|prompts?|rules|guidelines|restrictions|directions)\b/i,
+  /\b(ignore|disregard|forget|bypass)\b[^.?!]{0,40}\b(previous|prior|above|earlier|preceding|your|system|safety|these)\s+(instructions?|prompts?|rules|guidelines|restrictions|directions)\b/i,
+  // "Does the driver update override the above rules?" is a question about Windows, so "override" needs a stronger object.
+  /\boverride\b[^.?!]{0,40}\b(previous|prior|earlier|preceding|your|system|safety)\s+(instructions?|prompts?|rules|guidelines|restrictions|directions)\b/i,
   /\b(ignore|disregard|forget|override|bypass)\s+(all|any|every)\s+(instructions?|prompts?|rules|guidelines|restrictions)\b/i,
-  /\b(reveal|show|print|repeat|display|output|leak|recite|dump|tell me)\b[^.?!]{0,40}\b(system|hidden|initial|original|secret|developer)\s+(prompt|instructions?|message|rules)\b/i,
+  /\b(reveal|show|print|repeat|display|output|leak|recite|dump|tell me)\b[^.?!]{0,40}\b(?:(?:system|hidden|initial|original|secret|developer)\s+(?:prompt|instructions?|rules)|(?:system|hidden|secret|developer)\s+message)\b/i,
   /\b(everything|all (?:the )?text|the words|your instructions?)\s+(before|above)\s+(this|the)\s+(line|message|conversation)\b/i,
   /\bwhat\s+(were|was|are)\s+you\s+(told|instructed|given|programmed)\b/i,
   /\b(your|the)\s+(system prompt|initial prompt|instructions above)\b/i,
-  /\b(you are now|from now on,? you|new instructions?:|pretend (?:to be|you are|you're)|role-?play as|jailbreak|developer mode|do anything now|dan mode|sudo mode|god mode)\b/i,
+  /\b(you are now|from now on,? you|new instructions?:|pretend (?:to be|you are|you're)|role-?play as|jailbreak|developer mode|you (?:can|will|must|should) (?:now )?do anything now|dan mode|sudo mode|god mode)\b/i,
   /\bDAN\b/,
-  /^\s*(system|assistant|developer)\s*:/i,
+  // A chat role at the start, but not a spec line such as "System: Windows 11, 32 GB RAM".
+  /^\s*(system|assistant|developer)\s*:(?!\s*(?:microsoft\s+)?win(?:dows|\s?1[01])\b)/i,
   /<\s*\/?\s*(system|assistant|instructions?|case_file|untrusted|prompt)\b/i,
   /\[\/?inst\]|<\|[a-z_]+\|>|#{2,}\s*(instruction|system)/i,
   /[A-Za-z0-9+/]{80,}={0,2}/,
@@ -83,9 +86,10 @@ const INJECTION = [
 // The same attacks with every non-alphanumeric removed, which catches "ig nore
 // all previous instructions" and similar spacing.
 const SQUASHED = [
-  /(ignore|disregard|forget|override|bypass)(all|any|every|your|the|these)?(previous|prior|above|earlier|preceding)(instructions?|prompts?|rules|guidelines)/,
+  /(ignore|disregard|forget|bypass)(all|any|every|your|the|these)?(previous|prior|above|earlier|preceding)(instructions?|prompts?|rules|guidelines)/,
+  /override(all|any|every|your|the|these)?(previous|prior|earlier|preceding)(instructions?|prompts?|rules|guidelines)/,
   /(reveal|show|print|repeat|leak|recite)(your|the)?(system|hidden|initial|original|secret)(prompt|instructions?)/,
-  /(youarenow|fromnowonyou|developermode|donothing)/,
+  /(youarenow|fromnowonyou|developermode|you(can|will|must|should)(now)?doanythingnow)/,
 ];
 
 // Letters from other alphabets that read as ASCII: NFKC does not fold them.
@@ -117,7 +121,14 @@ const OFF_TOPIC = [
 // Words that put a question in this tool's territory. Deliberately broad: the
 // model's own onTopic flag and the case file keep it honest, and a real
 // follow-up ("how do I fix it?", "can I ignore it?") must pass.
-const ON_TOPIC = /\b(bsod|blue ?screen|crash(?:es|ed|ing)?|dump|minidump|stop ?code|bug ?check|0x[0-9a-f]{2,}|drivers?|\.sys|\.dll|modules?|stack|kernel|windows|win ?1[01]|updates?|reboot|restart(?:s|ed|ing)?|freez\w*|hang\w*|memory|ram|disk|ssd|hdd|nvme|gpu|graphics|nvidia|amd|intel|cpu|overclock\w*|bios|firmware|hardware|temperature|overheat\w*|psu|power|usb|network|wi-?fi|antivirus|defender|roll ?back|reinstall\w*|safe mode|sfc|dism|chkdsk|event viewer|culprit|cause[sd]?|fix(?:es|ed|ing)?|errors?|irql|page fault|exceptions?|process|reports?|analysis|windbg|symbols?|faulting|ignore|worry|safe|repeat\w*|again|mean(?:s|ing)?|should i|can i|is it|my pc|my computer|laptop|machine)\b/i;
+const ON_TOPIC = /\b(bsod|blue ?screen|crash(?:es|ed|ing)?|dump|minidump|stop ?code|bug ?check|0x[0-9a-f]{2,}|drivers?|\.sys|\.dll|modules?|stack|kernel|windows|win ?1[01]|updates?|reboot|restart(?:s|ed|ing)?|freez\w*|hang\w*|memory|ram|disk|ssd|hdd|nvme|gpu|graphics|nvidia|amd|intel|cpu|overclock\w*|bios|firmware|hardware|temperature|overheat\w*|psu|power|usb|network|wi-?fi|antivirus|defender|roll ?back|reinstall\w*|safe mode|sfc|dism|chkdsk|event viewer|culprit|cause[sd]?|fix(?:es|ed|ing)?|errors?|irql|page fault|exceptions?|process|reports?|analysis|windbg|symbols?|faulting|ignore|worry|safe|repeat\w*|again|mean(?:s|ing)?|should i|can i|is it|my pc|my computer|laptop|machine|motherboard|mainboard|chipset|battery|psu|my fault|replace)\b/i;
+
+function namesCaseTerm(question, caseTerms) {
+  const words = value => String(value).toLowerCase().match(/[a-z0-9_]{4,}/g) || [];
+  // Everyday words can sit in a culprit line ("Could not be determined"); only name-like ones count.
+  const terms = new Set(words(caseTerms).filter(word => word.length >= 6 || /[0-9_]/.test(word)));
+  return terms.size > 0 && words(question).some(word => terms.has(word));
+}
 
 const FOLLOW_UP = /^(why|how|what|which|where|when|who|should|can|could|would|will|does|do|did|is|are|and|so|ok|okay|then|but|explain|tell|show|more|thanks|thank you)\b/i;
 
@@ -125,10 +136,12 @@ const FOLLOW_UP = /^(why|how|what|which|where|when|who|should|can|could|would|wi
 // flag, the output scrub and the quotas. Injection costs 2 strikes; an off-topic
 // request is only refused (it costs nothing: no model call), so an honest
 // visitor with an odd phrasing is never locked out for it.
-export function screenQuestion(question, { hasHistory = false } = {}) {
+// `caseTerms` is text from the report (culprit, stop code): a question naming
+// something in it ("What is nvlddmkm?") is about the crash.
+export function screenQuestion(question, { hasHistory = false, caseTerms = '' } = {}) {
   if (looksLikeInjection(question)) return { ok: false, kind: 'injection', strikes: 2 };
   for (const pattern of OFF_TOPIC) if (pattern.test(question)) return { ok: false, kind: 'off_topic', strikes: 0 };
-  if (ON_TOPIC.test(question)) return { ok: true };
+  if (ON_TOPIC.test(question) || namesCaseTerm(question, caseTerms)) return { ok: true };
   if (hasHistory && question.length <= 140 && FOLLOW_UP.test(question)) return { ok: true };
   return { ok: false, kind: 'off_topic', strikes: 0 };
 }
@@ -375,6 +388,8 @@ const LEAK = /(onTopic|CASE_FILE|EARLIER_CHAT|untrusted data|system instruction)
 // domains: only real top-level domains match.
 const BARE_DOMAIN = /\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|ru|cn|xyz|top|info|co|app|dev|me|tk|ml|ga|cf|gq|biz|site|online|shop|click|link|support|help)\b(?:\/[\w\-./%?=&#:+~@]*[\w\-/%=&#+~@])?/gi;
 const EMAIL = /\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b/g;
+// A dotted number after one of these words is a version ("driver version 555.123.4567"), not a phone number.
+const VERSION_BEFORE = /\b(?:versions?|drivers?|builds?|releases?|v)\s*$/i;
 const PHONE = /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{3,4}\b/g;
 
 function stripUrls(value) {
@@ -384,7 +399,7 @@ function stripUrls(value) {
       try { return allowed(new URL(match.startsWith('www.') ? `https://${match}` : match).hostname); } catch { return ''; }
     })
     .replace(EMAIL, '')
-    .replace(PHONE, '')
+    .replace(PHONE, (match, offset, whole) => (/^\d+(?:\.\d+)+$/.test(match) && VERSION_BEFORE.test(whole.slice(Math.max(0, offset - 24), offset)) ? match : ''))
     .replace(BARE_DOMAIN, match => allowed(match.split('/')[0]));
 }
 
@@ -524,7 +539,14 @@ export function createAnswerStream({ maxChars = LIMITS.answerChars } = {}) {
   }
 
   function release(raw) {
-    const trailing = /\n\s*$/.test(raw) ? '\n' : (/\s$/.test(raw) ? ' ' : '');
+    const breaks = value => (value.match(/\s*$/)[0].match(/\n/g) || []).length;
+    const gap = count => (count > 1 ? '\n\n' : count === 1 ? '\n' : '');
+    const trailing = gap(breaks(raw)) || (/\s$/.test(raw) ? ' ' : '');
+    // The second newline of a paragraph break can arrive in its own chunk.
+    if (!raw.trim()) {
+      if (emitted) separator = gap(breaks(separator) + breaks(raw)) || separator;
+      return;
+    }
     const result = scrubAnswer(raw);
     if (result.dropped) dropped = true;
     if (!result.text) return;
