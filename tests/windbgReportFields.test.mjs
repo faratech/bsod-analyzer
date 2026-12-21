@@ -239,3 +239,9 @@ test('an empty or unresolved parsed stack never overrides the structured call st
   assert.equal(merged.callStack.length, 3);
   assert.equal(merged.callStack[2].module, 'nvlddmkm');
 });
+
+test('a process name with spaces is kept whole', () => {
+  const name = text => parseWinDbgOutput(text).systemInfo?.processName;
+  assert.equal(name('PROCESS_NAME:  Rainbow Six.exe  \r\nMODULE_NAME: nt'), 'Rainbow Six.exe');
+  assert.equal(name('PROCESS_NAME:\nMODULE_NAME: nt'), undefined, 'an empty name does not take the next line');
+});

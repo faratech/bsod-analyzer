@@ -5,6 +5,7 @@ import {
   generateMarkdownReport,
   getReportFacts,
   neutralizeBBCodeLinks,
+  neutralizeMarkdownLinks,
   redactPublicReportText
 } from '../shared/reportFacts.js';
 import { assertScalesLinearly } from './helpers/linearTime.mjs';
@@ -289,4 +290,30 @@ test('a forced crash carries a note that the original cause is not in the dump',
     assert.equal(getReportFacts(plain).forcedCrash, undefined, bugCheck.code);
     assert.doesNotMatch(generateForumReport(plain), /\*\*Note:\*\*/);
   }
+});
+
+test('public redaction keeps versions and times, and still hides addresses', () => {
+  for (const text of ['**Image version:** `6.0.1.8`', 'driver version 31.0.15.123', 'Uptime: 0 days 2:02:06.259', 'at 12:34:56', 'up 1:02:03:04']) {
+    assert.equal(redactPublicReportText(text), text);
+  }
+  assert.equal(redactPublicReportText('from 192.168.1.20 and fe80:0:0:0:1:2:3:4 or 00:1a:2b:3c:4d:5e'), 'from [ip-redacted] and [ip-redacted] or [ip-redacted]');
+});
+
+test('a driver\'s version is not shown as the Windows build', () => {
+  const build = report => getReportFacts(dumpFile({ summary: 's', probableCause: 'p', recommendations: [], ...report })).kernelBuild;
+  assert.equal(build({ imageName: 'tcpip.sys', imageVersion: '10.0.26100.1' }), undefined);
+  assert.equal(build({ imageName: 'ntkrnlmp.exe', imageVersion: '10.0.26100.4061' }), '26100.4061');
+});
+
+test('every Markdown link form is defused (issue #223)', () => {
+  for (const text of [
+    '[click](https://evil.example "title")', '[click](<https://evil.example>)', '[a [b] c](https://evil.example)',
+    '![x](//evil.example/a.png)', '[click][1]\n\n[1]: https://evil.example', '> - [1]: https://evil.example',
+  ]) {
+    const out = neutralizeMarkdownLinks(text);
+    assert.doesNotMatch(out, /\]\(|^[ \t>*+\-\d.)]*\[[^\]]+\]:/m, text);
+    assert.match(out, /evil\.example/, 'the address stays readable');
+  }
+  assert.equal(neutralizeMarkdownLinks('[click](https://a.example/x)'), 'click (https://a.example/x)');
+  assertScalesLinearly('neutralizeMarkdownLinks', neutralizeMarkdownLinks, scale => `\n${' >'.repeat(20_000 * scale)}${'['.repeat(20_000 * scale)}`);
 });

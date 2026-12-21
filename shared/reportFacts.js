@@ -1,6 +1,8 @@
 // Linked from forum summaries so readers can analyze their own dumps.
 const ANALYZER_URL = 'https://bsod.windowsforum.com';
 
+const KERNEL_IMAGE_RE = /^nt(?:krnlmp|oskrnl|krnlpa|krpamp)\.exe$/i;
+
 function clean(value) {
   if (typeof value !== 'string') return undefined;
   const text = value.replace(/\r|\n/g, ' ').replace(/`/g, "'").trim();
@@ -90,7 +92,8 @@ export function getReportFacts(dumpFile) {
   const source = evidenceSource(dumpFile);
   const kernelBuild = clean(report.systemInfo?.kernelBuild)
     || compactKernelBuild(report.systemInfo?.kernelImageVersion)
-    || compactKernelBuild(report.imageVersion)
+    // Only the kernel's own image carries the Windows build; a driver has its own version.
+    || (KERNEL_IMAGE_RE.test(clean(report.imageName) || '') ? compactKernelBuild(report.imageVersion) : undefined)
     || clean(report.systemInfo?.windowsVersion);
   const imageVersion = clean(report.imageBuild)
     || compactWindowsBuild(report.imageVersion)
@@ -166,10 +169,18 @@ const UNC_PATH_RE = new RegExp(String.raw`\\\\(?=[^\\/\s])${PATH_TAIL}`, 'g');
 // trailing "Users\Jane Doe" is masked whole.
 const PROFILE_NAME_RE = new RegExp(String.raw`\b(Users|Documents and Settings)([\\/]+)[^\\/\r\n"'\x60|<>*?:)]+`, 'gi');
 
+// Four dotted numbers are a version, not an address, right after a word that
+// says so ("Image version: `6.0.1.8`") or when a part is over 255.
+const VERSION_BEFORE_RE = /\b(?:versions?|ver|v|builds?|firmware|bios)[\s:=*`"'(.]{0,8}$/i;
+const isVersion = (match, offset, whole) => match.split('.').some(part => Number(part) > 255)
+  || VERSION_BEFORE_RE.test(whole.slice(Math.max(0, offset - 24), offset));
+// 12:34:56, or 1:02:03:04 with days: no address has that form.
+const CLOCK_RE = /^(?:\d{1,3}:)?\d{1,2}:[0-5]\d:[0-5]\d$/;
+
 export function redactPublicReportText(value) {
   return String(value || '')
-    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[ip-redacted]')
-    .replace(/\b(?:[0-9a-f]{1,4}:){2,}[0-9a-f:]{1,}\b/gi, '[ip-redacted]')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, (match, offset, whole) => (isVersion(match, offset, whole) ? match : '[ip-redacted]'))
+    .replace(/\b(?:[0-9a-f]{1,4}:){2,}[0-9a-f:]{1,}\b/gi, match => (CLOCK_RE.test(match) ? match : '[ip-redacted]'))
     .replace(PROFILE_NAME_RE, '$1$2[user-redacted]')
     .replace(DRIVE_PATH_RE, '[path-redacted]')
     .replace(DEVICE_PATH_RE, '[path-redacted]')
@@ -183,10 +194,12 @@ export function redactPublicReportText(value) {
 // content. Neutralize link syntax so a crafted dump cannot plant clickable
 // links at the destination (issue #81) — the URL stays visible as plain text.
 export function neutralizeMarkdownLinks(value) {
-  return String(value || '').replace(
-    /\[([^\]\n]{0,200})\]\((https?:\/\/[^\s)]+)\)/g,
-    '$1 ($2)'
-  );
+  return String(value || '')
+    .replace(/\[([^\]\n]{0,200})\]\((https?:\/\/[^\s)]+)\)/g, '$1 ($2)')
+    // Every other form (issue #223): titled, angle-bracketed, nested or
+    // non-http targets need "](", and reference links need a "[id]:" line.
+    .replace(/\]\(/g, '] (')
+    .replace(/^([ \t>*+\-\d.)]*\[[^\]\n]{1,999}\]):/gm, '$1 :');
 }
 
 // The forum summary is pasted into XenForo, which renders BBCode. Rewrite the

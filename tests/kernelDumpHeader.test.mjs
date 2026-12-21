@@ -91,3 +91,21 @@ test('a plausible run count parses (and stays bounded at the cap)', async () => 
   const bounded = parseKernelDumpHeader(buildPagedu64({ numberOfRuns: 0x10000, runCount: 4096 }));
   assert.ok(bounded.physicalMemoryDescriptor.runs.length <= 4096);
 });
+
+test('a module entry that ends exactly at the end of the file is kept (issue #196)', async () => {
+  const { parseDumpFile } = await loadKernelDumpModuleParser();
+  const STRINGS = 0x2100;
+  const MODULE = 0x2200;
+  const buffer = new ArrayBuffer(MODULE + 0x90);
+  const view = new DataView(buffer);
+  new Uint8Array(buffer).set(new TextEncoder().encode('PAGEDU64'));
+  view.setUint32(0x2000 + 0x30, MODULE, true);
+  view.setUint32(0x2000 + 0x38, STRINGS, true);
+  const name = 'last.sys';
+  view.setUint32(STRINGS, name.length, true);
+  [...name].forEach((ch, i) => view.setUint16(STRINGS + 4 + i * 2, ch.charCodeAt(0), true));
+  view.setUint32(MODULE, STRINGS, true);
+  view.setBigUint64(MODULE + 0x38, 0xfffff80000000000n, true);
+  view.setBigUint64(MODULE + 0x48, 0x1000n, true);
+  assert.deepEqual(parseDumpFile(buffer).modules.map(m => m.name), ['last.sys']);
+});

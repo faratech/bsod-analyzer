@@ -3,7 +3,7 @@
 
 import { MinidumpParser } from './minidumpStreams.js';
 import { validateBugCheckParameters as validateBugCheckParamsImported, analyzeBugCheckParameters, DumpValidator } from './dumpValidator.js';
-import { parseKernelDumpHeader } from './kernelDumpModuleParser.js';
+import { isPlausibleModuleFileName, parseKernelDumpHeader } from './kernelDumpModuleParser.js';
 import { BUG_CHECK_CODES, bugCheckName } from './bugCheckCodes.js';
 
 export { BUG_CHECK_CODES };
@@ -738,7 +738,24 @@ export function extractModuleList(buffer: ArrayBuffer, strings: string): ModuleI
 
 export function extractThreadContext(buffer: ArrayBuffer): ThreadContext | null {
     const view = new DataView(buffer);
-    
+    const isKernelAddress = (value?: bigint): value is bigint => value !== undefined && value > 0xFFFF000000000000n;
+
+    // A 64-bit kernel dump keeps the crashing CONTEXT at a fixed place in its
+    // header, whatever its flags; the scan below only knows two flag values.
+    if (buffer.byteLength >= 0x2000 && view.getUint32(0, true) === 0x45474150 && view.getUint32(4, true) === 0x34365544) {
+        const header = parseKernelDumpHeader(buffer);
+        const context = header?.context;
+        if (header && context && isKernelAddress(context.rip) && isKernelAddress(context.rsp)) {
+            return {
+                threadId: 0,
+                rip: context.rip,
+                rsp: context.rsp,
+                rbp: context.rbp,
+                ...(header.directoryTableBase ? { cr3: header.directoryTableBase } : {})
+            };
+        }
+    }
+
     // Look for CONTEXT structure markers
     // x64 CONTEXT starts with P1Home-P6Home (6 * 8 bytes of home space)
     // followed by ContextFlags
@@ -806,7 +823,8 @@ export function getStructuredDumpInfo(buffer: ArrayBuffer, strings: string): Str
             const parser = new MinidumpParser(buffer);
             
             // Override with more accurate data from MinidumpParser
-            const minidumpModules = parser.getModules();
+            // Names come from the dump file, which may be crafted (issue #192, cf #150).
+            const minidumpModules = parser.getModules().filter(m => isPlausibleModuleFileName(m.name));
             if (minidumpModules.length > 0) {
                 structuredInfo.moduleList = minidumpModules.map(m => ({
                     name: m.name,
@@ -817,19 +835,22 @@ export function getStructuredDumpInfo(buffer: ArrayBuffer, strings: string): Str
                 }));
             }
             
+            const minidumpException = parser.getException();
+            // The thread that raised the exception; the first listed one only
+            // when the dump does not say.
             const minidumpThreads = parser.getThreads();
-            if (minidumpThreads.length > 0 && minidumpThreads[0].instructionPointer !== 0n) {
+            const crashedThread = minidumpThreads.find(t => t.threadId === minidumpException?.threadId) ?? minidumpThreads[0];
+            if (crashedThread && crashedThread.instructionPointer !== 0n) {
                 structuredInfo.threadContext = {
-                    threadId: minidumpThreads[0].threadId,
-                    rip: minidumpThreads[0].instructionPointer,
-                    rsp: minidumpThreads[0].stackPointer,
-                    rbp: minidumpThreads[0].framePointer,
+                    threadId: crashedThread.threadId,
+                    rip: crashedThread.instructionPointer,
+                    rsp: crashedThread.stackPointer,
+                    rbp: crashedThread.framePointer,
                     cr3: structuredInfo.dumpHeader?.directoryTableBase,
-                    priority: minidumpThreads[0].priority,
+                    priority: crashedThread.priority,
                 };
             }
-            
-            const minidumpException = parser.getException();
+
             if (minidumpException) {
                 structuredInfo.exceptionInfo = {
                     code: minidumpException.exceptionCode,

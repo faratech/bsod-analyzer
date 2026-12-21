@@ -96,6 +96,7 @@ export interface MinidumpThread {
 }
 
 export interface MinidumpException {
+    threadId: number; // the thread that raised it
     exceptionCode: number;
     exceptionFlags: number;
     exceptionRecord: bigint;
@@ -258,10 +259,11 @@ export class MinidumpParser {
         const stream = this.streams.get(MinidumpStreamType.ExceptionStream);
         if (!stream || stream.rva + 168 > this.buffer.byteLength) return null;
         
-        // Skip ThreadId and alignment
+        // ThreadId and alignment come first, then the exception record
         const exceptionOffset = stream.rva + 8;
         
         const exception: MinidumpException = {
+            threadId: this.view.getUint32(stream.rva, true),
             exceptionCode: this.view.getUint32(exceptionOffset, true),
             exceptionFlags: this.view.getUint32(exceptionOffset + 4, true),
             exceptionRecord: this.view.getBigUint64(exceptionOffset + 8, true),

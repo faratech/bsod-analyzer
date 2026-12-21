@@ -326,10 +326,10 @@ export const CRASH_PATTERN_DATABASE: Record<number, CrashPattern> = {
         bugCheckCode: 0x000000C2,
         name: 'BAD_POOL_CALLER',
         parameters: {
-            param1: { name: 'Pool Violation Type', description: 'Type of pool corruption detected' },
-            param2: { name: 'Pool Header/Size', description: 'Pool header address or allocation size' },
-            param3: { name: 'Pool Header Contents', description: 'First part of pool header' },
-            param4: { name: 'Reserved', description: 'Reserved' }
+            param1: { name: 'Pool Violation Type', description: 'Type of invalid pool request' },
+            param2: { name: 'Depends on Arg1', description: 'Meaning depends on the violation type (often a pool header, address or IRQL)' },
+            param3: { name: 'Depends on Arg1', description: 'Meaning depends on the violation type' },
+            param4: { name: 'Depends on Arg1', description: 'Meaning depends on the violation type' }
         },
         commonCauses: [
             'Driver allocating/freeing pool incorrectly',
@@ -1560,27 +1560,37 @@ function getIrqlName(irql: number): string {
     return irqlNames[irql] || `IRQL ${irql}`;
 }
 
+// Parameter 1 of 0xC2 (Microsoft Learn, Bug Check 0xC2 parameters table).
 function getPoolViolationType(type: number): string {
     const violations: Record<number, string> = {
-        0x00: 'Unknown pool corruption',
-        0x01: 'Pool header corruption',
-        0x02: 'Pool header size corruption',
-        0x06: 'Attempt to free pool at invalid address',
-        0x07: 'Attempt to free pool already freed',
-        0x08: 'Quota process pointer corrupt',
-        0x09: 'Pool allocation contains ERESOURCE',
-        0x0A: 'Attempt to free pool with active timer',
-        0x0B: 'Memory manager structures corrupt',
-        0x0C: 'Attempt to mix session pool and other pool',
-        0x41: 'Pool quota cookie corrupt',
-        0x42: 'Pool freed by wrong thread',
-        0x43: 'Pool double freed',
-        0x44: 'Pool corrupted by driver using it after free',
-        0x46: 'Pool tracked table corrupt',
-        0x47: 'Pool tracking structures corrupt',
-        0x48: 'Cannot find pool allocation in tracker',
-        0x49: 'Pool allocation not tracked',
-        0x99: 'Pool page header corrupt'
+        0x00: 'The current thread requested a zero-byte pool allocation',
+        0x01: 'The pool header has been corrupted',
+        0x02: 'The pool header has been corrupted',
+        0x04: 'The pool header has been corrupted',
+        0x06: 'The current thread attempted to free the pool, which was already freed',
+        0x07: 'The current thread attempted to free the pool, which was already freed',
+        0x08: 'The current thread attempted to allocate the pool at an invalid IRQL',
+        0x09: 'The current thread attempted to free the pool at an invalid IRQL',
+        0x0A: 'The current thread attempted to free pool memory by using the wrong tag',
+        0x0B: 'The current thread attempted to release a quota on a corrupted pool allocation',
+        0x0C: 'The current thread attempted to release a quota on a corrupted pool allocation',
+        0x0D: 'The current thread attempted to release a quota on a corrupted pool allocation',
+        0x40: 'The current thread attempted to free the kernel pool at a user-mode address',
+        0x41: 'The current thread attempted to free a non-allocated nonpaged pool address',
+        0x42: 'The current thread attempted to free a virtual address that was never in any pool',
+        0x43: 'The current thread attempted to free a virtual address that was never in any pool',
+        0x44: 'The current thread attempted to free a non-allocated nonpaged pool address',
+        0x46: 'The current thread attempted to free an invalid pool address',
+        0x47: 'The current thread attempted to free a non-allocated nonpaged pool address',
+        0x48: 'The current thread attempted to free a non-allocated paged pool address',
+        0x50: 'The current thread attempted to free a non-allocated paged pool address',
+        0x60: 'The current thread attempted to free an invalid contiguous memory address',
+        0x99: 'The current thread attempted to free pool with an invalid address, or the pool header is corrupted',
+        0x9A: 'The current thread marked an allocation request MUST_SUCCEED, which is not supported',
+        0x9B: 'The current thread attempted to allocate a pool with a tag of 0',
+        0x9C: 'The current thread attempted to allocate a pool with a tag of "BIG"',
+        0x9D: 'The current thread attempted to allocate a pool with a tag that contains no letters or digits',
+        0x41286: 'The current thread attempted to free a paged pool address in the middle of an allocation'
     };
     return violations[type] || `Pool violation type 0x${type.toString(16)}`;
 }
