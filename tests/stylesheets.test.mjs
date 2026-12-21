@@ -86,7 +86,10 @@ test('the report card header lets a long filename wrap and keeps the expand butt
   assert.match(filename['min-width'], /^0(px)?$/);
   const group = decls('.result-header-main');
   assert.match(group['min-width'], /^0(px)?$/);
-  assert.match(group.flex, /^1 1 auto$/);
+  // Longhands, not the flex shorthand: jsdom 31 does not list `flex` among a rule's properties.
+  assert.equal(group['flex-grow'], '1');
+  assert.equal(group['flex-shrink'], '1');
+  assert.equal(group['flex-basis'], 'auto');
   assert.match(decls('.result-toggle')['flex-shrink'], /^0$/);
 });
 
@@ -101,7 +104,9 @@ function stickyBar(status) {
 
 test('a filled sticky ad bar uses the theme background, never a fixed white (issue #369)', () => {
   const { bar } = stickyBar('filled');
-  assert.equal(bar.backgroundColor, 'var(--bg-primary)');
+  // The theme background: jsdom 30 reports the declared var(), jsdom 31 the
+  // resolved dark-theme value. Either way it is never a fixed white.
+  assert.ok(['var(--bg-primary)', 'rgb(10, 10, 10)'].includes(bar.backgroundColor), bar.backgroundColor);
   assert.equal(bar.pointerEvents, 'auto');
   assert.equal(bar.position, 'fixed');
   // Flush with the bottom edge, so the page padding equals what it covers.
