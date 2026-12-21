@@ -28,7 +28,7 @@ const Privacy: React.FC = () => (
           <li>We keep the analysis to <strong>improve our AI</strong>, and we publish <strong>anonymous, aggregate crash statistics</strong> on the <Link to="/stats">statistics page</Link>.</li>
           <li>We send WindowsForum a short crash record (stop code, faulting driver, Windows version and the report&apos;s summary) so it can track crash trends across drivers and Windows updates. It publishes only aggregate figures.</li>
           <li>We never publish your dump, its analysis, its file name, or anything that identifies you or your PC.</li>
-          <li>Using the analyzer requires agreeing to this. If you&apos;d rather not, uncheck <em>Use my crash analysis to improve BSOD AI</em> on the analyzer and nothing will be uploaded.</li>
+          <li>Using the analyzer requires agreeing to this. If you&apos;d rather not, uncheck <em>I agree to the Terms of Use and Privacy Policy</em> on the analyzer and nothing will be uploaded.</li>
         </ul>
       </section>
 

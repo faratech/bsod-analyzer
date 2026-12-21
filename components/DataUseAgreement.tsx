@@ -63,7 +63,12 @@ const DataUseAgreement: React.FC<DataUseAgreementProps> = ({ accepted, onChange 
           onChange={e => handleChange(e.target.checked)}
           aria-describedby={helpId}
         />
-        <span className="data-use-label">Use my crash analysis to improve BSOD AI</span>
+        <span className="data-use-label">
+          I agree to the{' '}
+          <a href="https://windowsforum.com/help/terms/" target="_blank" rel="noopener noreferrer">Terms of Use</a>
+          {' '}and{' '}
+          <a href="https://windowsforum.com/help/privacy-policy/" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+        </span>
       </label>
       <p id={helpId} className="data-use-help">
         {accepted ? (

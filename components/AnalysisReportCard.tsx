@@ -143,7 +143,7 @@ const AnalysisReportCard: React.FC<AnalysisReportCardProps> = ({ dumpFile, onRet
                                 className="btn btn-primary"
                                 onClick={retryDisabled ? undefined : onRetry}
                                 disabled={retryDisabled}
-                                title={retryDisabled ? 'Check "Use my crash analysis to improve BSOD AI" to retry' : undefined}
+                                title={retryDisabled ? 'Check "I agree to the Terms of Use and Privacy Policy" to retry' : undefined}
                                 style={{marginTop: '1rem'}}
                             >
                                 &#x21BB; Retry Analysis
