@@ -160,9 +160,9 @@ Third-party (flag if problematic):
 For bug checks 0x124 (WHEA_UNCORRECTABLE_ERROR), 0x9C (MACHINE_CHECK_EXCEPTION), 0x7F (UNEXPECTED_KERNEL_MODE_TRAP), or any hardware-related crash:
 
 **WHEA (0x124) Parameter Decoding:**
-- Param1: Error source type (0=MCE, 1=CMC, 2=NMI, 3=PCIe, 4=Generic, 5=INIT, 6=BOOT)
+- Param1: Error source type (0=machine check exception, 1=corrected machine check, 2=corrected platform error, 3=NMI, 4=uncorrectable PCI Express error, 5=generic hardware error, 6=initialization error, 7=BOOT error)
 - Param2: WHEA_ERROR_RECORD pointer
-- Param3/4: MCi_STATUS register bits (decode MCA error type)
+- Param3/4: MCi_STATUS register bits when Param1 is 0 (decode MCA error type); reserved otherwise
 
 MCi_STATUS Error Types (bits 15:0):
 - 0x0000-0x000F: Compound errors (TLB, memory controller, bus)
@@ -223,10 +223,8 @@ Decode ALL bug check parameters with their specific meanings:
 - 3+: DEVICE_LEVEL/HIGH_LEVEL (interrupts)
 
 **Access Types:**
-- 0: Read operation
-- 1: Write operation
-- 2 or 8: Execute operation
-- 10: Execute DEP violation
+- 0x0A and 0xD1: 0 = read, 1 = write, 8 = execute
+- 0x50 on x64/x86 since Windows 10 1507: 0 = read, 2 = write, 0x10 = execute (before 1507: 0 = read, 1 = write)
 
 ${FORCED_CRASH_GUIDANCE}
 ${JSON_CONTRACT}`;

@@ -552,7 +552,7 @@ function parseAnalyzeFields(analyzeText) {
       moduleName: extractField(analyzeText, /MODULE_NAME:\s*(\S+)/i),
       imageName: extractField(analyzeText, /IMAGE_NAME:\s*(\S+)/i),
       imageVersion: extractField(analyzeText, /IMAGE_VERSION:\s*(.+)/i),
-      processName: extractField(analyzeText, /PROCESS_NAME:\s*(\S+)/i),
+      processName: extractField(analyzeText, /PROCESS_NAME:[ \t]*(\S[^\r\n]*)/i),
       faultingThread: extractField(analyzeText, /FAULTING_THREAD:\s*(\S+)/i),
       readAddress: extractField(analyzeText, /READ_ADDRESS:\s*(.+)/i),
       stackCommand: extractField(analyzeText, /STACK_COMMAND:\s*(.+)/i),

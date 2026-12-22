@@ -86,17 +86,37 @@ export function buildCorpusRow(job, { ingestSource = 'live', fileHash, fileSizeB
   };
 }
 
-// insertAll takes a JSON column as a string holding JSON. `stdout` is the
-// concatenation of the per-command `sections`, so it is the one field dropped
-// (and flagged) if a rare giant result would exceed the request limit.
-export function toInsertAllRow(row) {
-  let result = row.result;
-  let json = result === null ? null : JSON.stringify(result);
-  if (json && Buffer.byteLength(json) > MAX_ROW_BYTES && typeof result.stdout === 'string') {
-    result = { ...result, stdout: null, stdout_omitted_for_size: true };
-    json = JSON.stringify(result);
+// insertAll takes a JSON column as a string holding JSON, so the size that
+// counts is the string's, escaped once more. `stdout` is the concatenation of
+// the per-command `sections`, so it is the first field dropped (and flagged) if
+// a rare giant result would exceed the request limit. If that is not enough the
+// largest fields follow, named in `omitted_for_size` (issue #221); `lossy` then
+// says the row no longer holds everything.
+function fitResult(result) {
+  if (result === null || typeof result !== 'object') return { json: result === null ? null : JSON.stringify(result), lossy: false };
+  const sizeOf = value => Buffer.byteLength(JSON.stringify(JSON.stringify(value) ?? null));
+  let total = sizeOf(result);
+  if (total <= MAX_ROW_BYTES) return { json: JSON.stringify(result), lossy: false };
+  const out = { ...result };
+  if (typeof out.stdout === 'string') {
+    total -= sizeOf(out.stdout);
+    out.stdout = null;
+    out.stdout_omitted_for_size = true;
   }
-  return { ...row, result: json };
+  const omitted = [];
+  const bySize = Object.entries(out).map(([key, value]) => [key, sizeOf(value)]).sort((a, b) => b[1] - a[1]);
+  for (const [key, size] of bySize) {
+    if (total <= MAX_ROW_BYTES) break;
+    total -= size;
+    out[key] = null;
+    omitted.push(key);
+  }
+  if (omitted.length) out.omitted_for_size = omitted;
+  return { json: JSON.stringify(out), lossy: omitted.length > 0 };
+}
+
+export function toInsertAllRow(row) {
+  return { ...row, result: fitResult(row.result).json };
 }
 
 function jsonValue(value) {
@@ -134,16 +154,18 @@ export function buildAiReportRow(entry, { now = Date.now(), reportId } = {}) {
   };
 }
 
-// JSON columns travel as strings in insertAll; the prompt is the only field
-// dropped (and flagged) if a row would exceed the request limit.
+// JSON columns travel as strings in insertAll. If a row would exceed the request
+// limit the prompt is dropped (and flagged), then the raw response and the
+// reports, until it fits (issue #221).
 export function toAiInsertAllRow(row) {
   const out = { ...row };
   for (const key of ['report', 'final_report', 'usage']) {
     out[key] = row[key] === null ? null : JSON.stringify(row[key]);
   }
-  if (Buffer.byteLength(JSON.stringify(out)) > MAX_ROW_BYTES) {
-    out.prompt_text = null;
-    out.prompt_omitted_for_size = true;
+  for (const key of ['prompt_text', 'response_text', 'report', 'final_report']) {
+    if (Buffer.byteLength(JSON.stringify(out)) <= MAX_ROW_BYTES) break;
+    if (key === 'prompt_text') out.prompt_omitted_for_size = true;
+    out[key] = null;
   }
   return out;
 }
@@ -164,7 +186,8 @@ export function createWinDbgCorpusRecorder({
     throw new TypeError('BigQuery dataset/table names must be plain identifiers');
   }
   const { accessToken, projectIdentifier } = createGcpMetadataAuth({ projectId, getAccessToken, fetchImpl });
-  const recent = new Set(); // job ids already recorded by this instance
+  const recent = new Map(); // job id -> settled? for jobs this instance stored (false: still to acknowledge)
+  const inFlight = new Map(); // job id -> the record() running for it
 
   async function insert(targetTable, insertId, json) {
     const projectName = await projectIdentifier();
@@ -185,27 +208,56 @@ export function createWinDbgCorpusRecorder({
     }
   }
 
-  function remember(jobId) {
-    recent.add(jobId);
-    if (recent.size > RECENT_LIMIT) recent.delete(recent.values().next().value);
+  function remember(jobId, settled) {
+    recent.set(jobId, settled);
+    if (recent.size > RECENT_LIMIT) recent.delete(recent.keys().next().value);
   }
 
-  // Returns true once the row is stored (and acknowledged, best-effort).
-  async function record(job, meta = {}) {
-    if (!isEnabled() || !job?.id || mapWinDbgJobStatus(job.status) !== 'completed' || recent.has(job.id)) return false;
-    const row = buildCorpusRow(job, { ...meta, ingestSource: 'live', now: now() });
+  async function acknowledge(jobId) {
     try {
-      await insert(table, row.job_id, toInsertAllRow(row));
+      await markArchived([jobId]);
+      remember(jobId, true);
+    } catch (error) {
+      logger.warn?.('corpus.ack_failed', { jobId, error: error?.message || String(error) });
+    }
+  }
+
+  // Returns true once the row is stored (and acknowledged, best-effort), false
+  // when nothing was stored by this call. Ids are compared as strings, polls that
+  // arrive while a job is being stored share that work (issue #203), and a failed
+  // acknowledgement is tried again on the next poll (issue #220).
+  async function record(job, meta = {}) {
+    if (!isEnabled() || !job?.id || mapWinDbgJobStatus(job.status) !== 'completed') return false;
+    const id = String(job.id);
+    if (inFlight.has(id)) {
+      await inFlight.get(id);
+      return false;
+    }
+    const work = recent.has(id)
+      ? (recent.get(id) ? Promise.resolve(false) : acknowledge(id).then(() => false))
+      : store(job, meta);
+    inFlight.set(id, work);
+    try {
+      return await work;
+    } finally {
+      inFlight.delete(id);
+    }
+  }
+
+  async function store(job, meta) {
+    const row = buildCorpusRow(job, { ...meta, ingestSource: 'live', now: now() });
+    const { json, lossy } = fitResult(row.result);
+    try {
+      await insert(table, row.job_id, { ...row, result: json });
     } catch (error) {
       logger.warn?.('corpus.insert_failed', { jobId: row.job_id, error: error?.message || String(error) });
       return false;
     }
-    remember(row.job_id);
-    try {
-      await markArchived([row.job_id]);
-    } catch (error) {
-      logger.warn?.('corpus.ack_failed', { jobId: row.job_id, error: error?.message || String(error) });
-    }
+    // WinDbg-API prunes the raw output of acknowledged jobs: keep its copy when
+    // this row had to leave evidence out.
+    remember(row.job_id, lossy);
+    if (lossy) logger.warn?.('corpus.row_trimmed', { jobId: row.job_id });
+    else await acknowledge(row.job_id);
     return true;
   }
 

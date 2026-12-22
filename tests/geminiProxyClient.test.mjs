@@ -741,6 +741,43 @@ test('non-ASCII profile names leave no fragment in the fallback prompt, text or 
 // Issue #367: both prompt builders must hand the dump's names to the text
 // redactor. Here the only profile path lies beyond the 25,000-char strings
 // cap, so the prompt text itself never reveals the name.
+test('the fallback prompt describes bug check parameters as Microsoft documents them', async t => {
+  installBrowserStubs(t);
+  installUploadStub('fail');
+  const { analyzeDumpFiles } = await loadProxy();
+  const promptFor = async (code, params) => {
+    const bytes = new Uint8Array(0x2100);
+    bytes.set(new TextEncoder().encode('PAGEDU64'));
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0x38, code, true);
+    params.forEach((p, i) => view.setBigUint64(0x40 + i * 8, p, true));
+    let prompt = '';
+    globalThis.fetch = async (url, init) => {
+      if (!String(url).includes('generateContent')) return json(404, {});
+      prompt = JSON.stringify(JSON.parse(init.body)).split('BUG CHECK DETECTED').pop();
+      return aiAnswer({ summary: 's', probableCause: 'p', culprit: 'x.sys', recommendations: ['r'] });
+    };
+    await analyzeOne(analyzeDumpFiles, dumpFile({ file: new File([bytes], 'crash.dmp') }));
+    return prompt;
+  };
+  const address = 0xfffff80012345678n;
+  const pageFault = await promptFor(0x50, [address, 2n, address, 0n]);
+  assert.match(pageFault, /Access Type: Write/);
+  assert.doesNotMatch(pageFault, /2=Execute/);
+  const whea = await promptFor(0x124, [4n, address, 0n, 0n]);
+  assert.match(whea, /uncorrectable PCI Express error/);
+  assert.doesNotMatch(whea, /MCE bank number/);
+  assert.doesNotMatch(await promptFor(0x139, [3n, address, address, 0n]), /security cookie/);
+  assert.match(await promptFor(0x133, [1n, 0x1e00n, address, 0n]), /cumulatively/);
+  assert.match(await promptFor(0xC2, [7n, 0n, 0n, 0n]), /already freed/);
+});
+
+test('the shared prompt lists the documented WHEA sources and access types', async () => {
+  const { LOCAL_DUMP_PREFIX } = await import('../shared/promptTemplates.js');
+  assert.match(LOCAL_DUMP_PREFIX, /3=NMI, 4=uncorrectable PCI Express/);
+  assert.doesNotMatch(LOCAL_DUMP_PREFIX, /2 or 8: Execute/);
+});
+
 test('names revealed only beyond the strings cap are still redacted in both fallback prompts (issue #367)', async t => {
   const filler = Array.from({ length: 800 }, (_, i) => `filler string number ${i} abcdefghij\0`).join('');
   const local = minidumpWithStack(0x40000, new Uint8Array(0x400).fill(0xcc));

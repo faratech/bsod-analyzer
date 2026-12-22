@@ -155,3 +155,14 @@ test('0x124 WHEA_UNCORRECTABLE_ERROR Arg1 is the error source type (#318)', () =
   assert.match(explain(0x124, 3, 0xBE000000n), /MCi_STATUS.*Arg1 = 0.*reserved otherwise/i);
   assert.match(explain(0x124, 4, 0x800400n), /MCi_STATUS.*Arg1 = 0.*reserved otherwise/i);
 });
+
+test('0xC2 Arg1 matches the Microsoft Learn table', () => {
+  assert.match(decoded(0xC2, 1, 0x00n), /zero-byte pool allocation/);
+  assert.match(decoded(0xC2, 1, 0x07n), /already freed/);
+  assert.match(decoded(0xC2, 1, 0x08n), /allocate the pool at an invalid IRQL/);
+  assert.match(decoded(0xC2, 1, 0x09n), /free the pool at an invalid IRQL/);
+  assert.match(decoded(0xC2, 1, 0x0An), /wrong tag/);
+  assert.match(decoded(0xC2, 1, 0x46n), /invalid pool address/);
+  assert.match(decoded(0xC2, 1, 0x9Bn), /tag of 0/);
+  assert.equal(decoded(0xC2, 1, 0x77n), 'Pool violation type 0x77');
+});

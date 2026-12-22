@@ -86,12 +86,18 @@ export function createArchiveDumpExtractor({
     }
   }
 
-  function checkListedBounds(totalListedSize, fileCount, compressedSize) {
+  // Folders do not count toward the file limit, but they are not free either.
+  const maxFolderCount = maxFileCount * 10;
+
+  function checkListedBounds(totalListedSize, fileCount, compressedSize, folderCount) {
     if (totalListedSize > maxExtractedSize) {
       throw new Error(`Archive too large when extracted (${(totalListedSize / 1024 / 1024).toFixed(1)}MB). Maximum is ${(maxExtractedSize / 1024 / 1024).toFixed(0)}MB.`);
     }
     if (fileCount > maxFileCount) {
       throw new Error(`Archive contains too many files (${fileCount}). Maximum is ${maxFileCount}.`);
+    }
+    if (folderCount > maxFolderCount) {
+      throw new Error(`Archive contains too many folders (${folderCount}). Maximum is ${maxFolderCount}.`);
     }
     if (compressedSize > 0 && totalListedSize / compressedSize > maxCompressionRatio) {
       throw new Error('Archive compression ratio too high — possible archive bomb');
@@ -118,7 +124,12 @@ export function createArchiveDumpExtractor({
       fileCount++;
     }
 
-    checkListedBounds(totalExtractedSize, fileCount, buffer.length);
+    // An entry's block ends at a blank line. The Folder field is missing for
+    // some formats, which then mark a folder in the attributes.
+    const folderCount = listing.split(/\r?\n\r?\n/).filter(block =>
+      /^Size = \d+/m.test(block) && /^(?:Folder = \+|Attributes = [A-Z]*D)/m.test(block)).length;
+
+    checkListedBounds(totalExtractedSize, fileCount - folderCount, buffer.length, folderCount);
     await extractVia7z(archivePath, extractDir);
   }
 
@@ -164,7 +175,8 @@ export function createArchiveDumpExtractor({
       totalListedSize += size;
     }
 
-    checkListedBounds(totalListedSize, fileList.length, buffer.length);
+    const folderCount = fileList.filter(line => /^\s*d/.test(line)).length;
+    checkListedBounds(totalListedSize, fileList.length - folderCount, buffer.length, folderCount);
 
     try {
       await run('bsdtar', ['xf', archivePath, '-C', extractDir], { timeout: 30000 });

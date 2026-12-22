@@ -255,3 +255,48 @@ test('rows record the data-use terms version they were collected under', () => {
   assert.equal(buildCorpusRow(job).data_use_terms, null);
   assert.equal(buildAiReportRow({ report: { a: 1 }, dataUseTerms: 'api-2026-09' }, { reportId: 'r' }).data_use_terms, 'api-2026-09');
 });
+
+const recorderWith = (fetchImpl, markArchived, warnings = []) => createWinDbgCorpusRecorder({
+  projectId: 'proj', getAccessToken: async () => 'tok', fetchImpl, markArchived, logger: { warn: event => warnings.push(event) }
+});
+
+test('a job is stored once, for numeric ids and for polls that overlap (issue #203)', async () => {
+  const { calls, fetchImpl } = fakeFetch([]);
+  const acked = [];
+  const recorder = recorderWith(fetchImpl, async ids => { acked.push(...ids); });
+  const numeric = { ...job, id: 123 };
+  assert.deepEqual(await Promise.all([recorder.record(numeric), recorder.record(numeric)]), [true, false]);
+  assert.equal(await recorder.record({ ...job, id: '123' }), false);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(acked, ['123']);
+});
+
+test('a failed acknowledgement is retried on the next poll, without storing again (issue #220)', async () => {
+  const { calls, fetchImpl } = fakeFetch([]);
+  let attempts = 0;
+  const recorder = recorderWith(fetchImpl, async () => { attempts += 1; if (attempts === 1) throw new Error('down'); });
+  assert.equal(await recorder.record(job), true);
+  await recorder.record(job);
+  await recorder.record(job);
+  assert.equal(attempts, 2, 'retried once, then settled');
+  assert.equal(calls.length, 1);
+});
+
+test('an oversize result is trimmed to fit whatever field is large, and is not acknowledged (issue #221)', async () => {
+  const { calls, fetchImpl } = fakeFetch([]);
+  const acked = [];
+  const warnings = [];
+  const recorder = recorderWith(fetchImpl, async ids => { acked.push(...ids); }, warnings);
+  const big = { ...result, sections: { STEP_01: '"\n'.repeat(4 * 1024 * 1024) } };
+  assert.equal(await recorder.record({ ...job, result: big }), true);
+  assert.ok(Buffer.byteLength(calls[0].init.body) < 10 * 1024 * 1024, 'the request fits the insertAll limit');
+  const stored = JSON.parse(JSON.parse(calls[0].init.body).rows[0].json.result);
+  assert.deepEqual(stored.omitted_for_size, ['sections']);
+  assert.deepEqual(stored.ai_signal, result.ai_signal);
+  assert.deepEqual(acked, [], 'WinDbg-API keeps the only full copy');
+  assert.deepEqual(warnings, ['corpus.row_trimmed']);
+
+  const ai = toAiInsertAllRow(buildAiReportRow({ promptText: 'p', responseText: 'r'.repeat(MAX_ROW_BYTES), report: { a: 1 } }));
+  assert.ok(Buffer.byteLength(JSON.stringify(ai)) <= MAX_ROW_BYTES);
+  assert.equal(ai.report, '{"a":1}');
+});

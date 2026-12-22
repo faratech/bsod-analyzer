@@ -166,7 +166,7 @@ function parseKernelDump64(buffer: ArrayBuffer): KernelDumpResult | null {
   const modules: ParsedModule[] = [];
   let offset = modulesRva;
 
-  while (offset + MODULE64_SIZE < view.byteLength) {
+  while (offset + MODULE64_SIZE <= view.byteLength) {
     const nameRva = view.getUint32(offset + MODULE64_PATH_OFFSET, true);
 
     // Check for end of module list

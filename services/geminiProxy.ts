@@ -6,7 +6,7 @@ import { initializeSession, handleSessionError, getSessionGeneration } from '../
 import { getStructuredDumpInfo, extractBugCheckInfo, isLegitimateModuleName } from '../utils/dumpParser';
 import { parseDumpFile as parseKernelDump, KernelDumpResult } from '../utils/kernelDumpModuleParser';
 import { findMatchingPattern, getEnhancedRecommendations, analyzeCrashContext } from '../utils/knownPatterns';
-import { getParameterExplanation } from '../utils/crashPatternDatabase';
+import { CRASH_PATTERN_DATABASE, getParameterExplanation } from '../utils/crashPatternDatabase';
 import { FILE_SIZE_THRESHOLDS, PROCESSING_LIMITS } from '../constants';
 import { analyzeMemoryPatterns } from '../utils/memoryPatternAnalyzer';
 import { extractDriverVersions, identifyOutdatedDrivers } from '../utils/peParser';
@@ -423,66 +423,24 @@ async function readSampledDumpBuffer(file: File): Promise<{ buffer: ArrayBuffer;
     return { buffer: combined.buffer, ranges };
 }
 
+const BUG_CHECK_NOTES: Record<number, string> = {
+    0x124: 'This indicates a HARDWARE ERROR reported by the CPU, chipset or a device',
+    0x139: 'The kernel detected corruption of a critical data structure',
+    0xC2: 'A driver made an invalid pool request',
+    0x133: 'Time at DISPATCH_LEVEL or above exceeded the permitted limit'
+};
+
 // Enhanced extraction functions
 function getBugCheckParameterMeaning(code: number, params: bigint[]): string {
     const forced = describeForcedCrashParameters(code, params);
     if (forced) return forced;
-    // Provide specific parameter meanings for common bug checks
     switch (code) {
-        case 0x0000000A: // IRQL_NOT_LESS_OR_EQUAL
-            return `- Arg1: Memory referenced (0x${params[0].toString(16)})
-- Arg2: IRQL at time of reference (${params[1]})
-- Arg3: 0=Read, 1=Write (${params[2]})
-- Arg4: Address that referenced memory (0x${params[3].toString(16)})`;
-        
-        case 0x00000050: // PAGE_FAULT_IN_NONPAGED_AREA
-            return `- Arg1: Memory referenced (0x${params[0].toString(16)})
-- Arg2: 0=Read, 1=Write, 2=Execute (${params[1]})
-- Arg3: Address that referenced memory (0x${params[2].toString(16)})
-- Arg4: Reserved`;
-        
-        case 0x0000007E: // SYSTEM_THREAD_EXCEPTION_NOT_HANDLED
         case 0x0000008E: // KERNEL_MODE_EXCEPTION_NOT_HANDLED
-        case 0x0000001E: // KMODE_EXCEPTION_NOT_HANDLED
-            return `- Arg1: Exception code (0x${params[0].toString(16)})
-- Arg2: Address where exception occurred (0x${params[1].toString(16)})
-- Arg3: Exception parameter 0 (0x${params[2].toString(16)})
-- Arg4: Exception parameter 1 (0x${params[3].toString(16)})`;
-        
-        case 0x00000124: // WHEA_UNCORRECTABLE_ERROR
-            return `- Arg1: MCE bank number or 0 for other types
-- Arg2: Address of WHEA_ERROR_RECORD structure
-- Arg3: High 32 bits of MCi_STATUS MSR
-- Arg4: Low 32 bits of MCi_STATUS MSR
-**This indicates a HARDWARE ERROR detected by the CPU/chipset**`;
-        
-        case 0x00000139: // KERNEL_SECURITY_CHECK_FAILURE
-            return `- Arg1: Type of corruption (${params[0]})
-- Arg2: Address of corruption or security check
-- Arg3: Expected security cookie or additional info
-- Arg4: Additional context
-**Security mitigation detected corruption or exploit attempt**`;
-        
-        case 0x000000D1: // DRIVER_IRQL_NOT_LESS_OR_EQUAL
-            return `- Arg1: Memory referenced (0x${params[0].toString(16)})
-- Arg2: IRQL at time of reference (${params[1]})
-- Arg3: 0=Read, 1=Write, 2=Execute (${params[2]})
-- Arg4: Address in driver that caused error (0x${params[3].toString(16)})`;
-        
-        case 0x000000C2: // BAD_POOL_CALLER
-            return `- Arg1: Pool violation type (0x${params[0].toString(16)})
-- Arg2: Pool header address or size
-- Arg3: First part of pool header contents
-- Arg4: 0
-**Memory pool corruption detected - often indicates driver bugs**`;
-        
-        case 0x00000133: // DPC_WATCHDOG_VIOLATION
-            return `- Arg1: DPC time count (if 0, single DPC exceeded timeout)
-- Arg2: DPC time limit
-- Arg3: Cast to nt!DPC_WATCHDOG_GLOBAL_TRIAGE_BLOCK
-- Arg4: 0
-**A DPC routine exceeded the permitted time limit**`;
-            
+            return `- Arg1: Exception code that was not handled (0x${params[0].toString(16)})
+- Arg2: Address where the exception occurred (0x${params[1].toString(16)})
+- Arg3: Trap frame (0x${params[2].toString(16)})
+- Arg4: Reserved`;
+
         case 0x000000F5: // FLTMGR_FILE_SYSTEM
             return `- Arg1: Error Type (0x${params[0].toString(16)})
 ${params[0] === 0x6En ? '  - 0x6E = The context structure was referenced after being freed' : ''}
@@ -499,6 +457,13 @@ ${params[0] === 0x6Dn ? '  - 0x6D = Attempted to reference FLT_FILTER after dele
 **Filter Manager detected a fatal error - usually a filter driver bug**`;
             
         default:
+            // One source for parameter meanings: the table the report itself uses.
+            if (CRASH_PATTERN_DATABASE[code]) {
+                const meanings = ([1, 2, 3, 4] as const).map(n =>
+                    `- Arg${n}: ${getParameterExplanation(code, n, params[n - 1]).trim().replace(/\n/g, '; ')}`);
+                const note = BUG_CHECK_NOTES[code];
+                return [...meanings, ...(note ? [`**${note}**`] : [])].join('\n');
+            }
             return `- Arg1: 0x${params[0].toString(16)}
 - Arg2: 0x${params[1].toString(16)}
 - Arg3: 0x${params[2].toString(16)}
@@ -1563,8 +1528,10 @@ export const analyzeDumpFiles = async (
                     const threads = parser.getThreads();
                     
                     if (threads.length > 0) {
-                        // Get stack data from first thread
-                        const thread = threads[0];
+                        // The thread that raised the exception, not whichever is listed first.
+                        const crashedId = parser.getException()?.threadId;
+                        const crashedIndex = Math.max(0, threads.findIndex(t => t.threadId === crashedId));
+                        const thread = threads[crashedIndex];
                         const stackMemory = parser.getThreadStack(thread.threadId);
                         
                         if (stackMemory && stackMemory.byteLength > 0) {
@@ -1574,9 +1541,10 @@ export const analyzeDumpFiles = async (
                         
                         // Build thread information
                         const threadDetails = [];
-                        for (let i = 0; i < Math.min(threads.length, 10); i++) {
+                        const listed = [crashedIndex, ...threads.keys()].filter((n, at, all) => all.indexOf(n) === at).slice(0, 10);
+                        for (const i of listed) {
                             const t = threads[i];
-                            threadDetails.push(`Thread ${i} (ID: ${t.threadId}): RIP=0x${t.instructionPointer.toString(16)}, RSP=0x${t.stackPointer.toString(16)}, RBP=0x${t.framePointer.toString(16)}, Priority=${t.priority}`);
+                            threadDetails.push(`Thread ${i} (ID: ${t.threadId}${t.threadId === crashedId ? ', raised the exception' : ''}): RIP=0x${t.instructionPointer.toString(16)}, RSP=0x${t.stackPointer.toString(16)}, RBP=0x${t.framePointer.toString(16)}, Priority=${t.priority}`);
                         }
                         threadInfo = threadDetails.join('\n');
                     }
