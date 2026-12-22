@@ -29,6 +29,13 @@ export const useAnalysis = () => {
         setError('Security check expired. Please complete Turnstile again, then retry analysis.');
     }), [setError]);
 
+    // Leaving the page cancels the run: its results have nowhere to go, and the
+    // upload and AI request would keep using the visitor's quota.
+    useEffect(() => () => {
+        runIdRef.current += 1;
+        abortRef.current?.abort();
+    }, []);
+
     const analyzeFiles = useCallback(async (
         dumpFiles: DumpFile[],
         onUpdate: (updater: (prevFiles: DumpFile[]) => DumpFile[]) => void,

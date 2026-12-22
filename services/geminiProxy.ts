@@ -1161,11 +1161,14 @@ function reusableWinDbgResult(dumpFile: DumpFile): RetainedWinDbgResult | null {
     return kept;
 }
 
+const STAGE_ORDER = ['uploading', 'queued', 'processing', 'downloading', 'analyzing', 'complete'] as const;
+type AnalysisStage = typeof STAGE_ORDER[number];
+
 export const analyzeDumpFiles = async (
     files: DumpFile[],
-    onProgress?: (stage: 'uploading' | 'queued' | 'processing' | 'downloading' | 'analyzing' | 'complete', message: string) => void,
+    onAnyProgress?: (stage: AnalysisStage, message: string) => void,
     onFileComplete?: (result: FileAnalysisResult) => void,
-    onUploadProgress?: (percent: number) => void,
+    onAnyUploadProgress?: (percent: number) => void,
     options?: { signal?: AbortSignal }
 ) => {
     const MAX_CLIENT_ANALYSIS_CONCURRENCY = 2;
@@ -1180,7 +1183,37 @@ export const analyzeDumpFiles = async (
     // WinDBG upload concurrency and force avoidable local-analysis fallbacks.
     // Each file's result is streamed to onFileComplete as it finishes
 
+    // Files run side by side but share one progress card. It shows the least
+    // advanced file, so it does not flip between two of them.
+    type Progress = { stage: AnalysisStage; message: string; percent?: number };
+    const active = new Map<DumpFile, Progress>();
+    let shown: DumpFile | null = null;
+    const rank = ({ stage, percent }: Progress) =>
+        STAGE_ORDER.indexOf(stage) + (stage === 'uploading' ? (percent ?? 0) / 101 : 0);
+    const showProgress = (changed: DumpFile | null, percentOnly = false) => {
+        let lead = shown && active.has(shown) ? shown : null;
+        for (const [candidate, state] of active) {
+            if (!lead || rank(state) < rank(active.get(lead)!)) lead = candidate;
+        }
+        const switched = lead !== shown;
+        shown = lead;
+        if (!lead || (!switched && lead !== changed)) return;
+        const { stage, message, percent } = active.get(lead)!;
+        if (switched || !percentOnly) onAnyProgress?.(stage, message);
+        if (stage === 'uploading' && percent !== undefined) onAnyUploadProgress?.(percent);
+    };
+
     const analyzeFile = async (dumpFile: DumpFile): Promise<FileAnalysisResult> => {
+        const onProgress = (stage: AnalysisStage, message: string) => {
+            const percent = stage === 'uploading' ? active.get(dumpFile)?.percent : undefined;
+            active.set(dumpFile, { stage, message, percent });
+            showProgress(dumpFile);
+        };
+        const onUploadProgress = (percent: number) => {
+            const state = active.get(dumpFile) ?? { stage: 'uploading' as const, message: 'Uploading...' };
+            active.set(dumpFile, { ...state, percent });
+            showProgress(dumpFile, true);
+        };
         const fileLabel = dumpFile.displayName || dumpFile.file.name;
         const result = await (async () => {
         try {
@@ -2015,9 +2048,12 @@ ${getBugCheckParameterMeaning(structuredInfo.bugCheckInfo.code, [
             const index = nextIndex++;
             const result = await analyzeFile(files[index]);
             results[index] = result;
+            active.delete(files[index]);
             if (onFileComplete && !options?.signal?.aborted) {
                 onFileComplete(result);
             }
+            // The next file, if any, has not reported yet: show the other one meanwhile.
+            if (!options?.signal?.aborted) showProgress(null);
         }
     });
 
