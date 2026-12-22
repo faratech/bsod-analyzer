@@ -9,7 +9,7 @@ import AnalysisResults from '../components/AnalysisResults';
 import AnalysisProgress from '../components/AnalysisProgress';
 import AnalysisCompletionAnnouncer from '../components/AnalysisCompletionAnnouncer';
 import { AnalyzeIcon, WandIcon } from '../components/Icons';
-import BsodAiChat from '../components/BsodAiChat';
+import BsodAiChat from '../components/LazyBsodAiChat';
 import { reactionFor } from '../utils/mascotReaction';
 import { getBsodAiStatus } from '../services/bsodAiService';
 import SEO from '../components/SEO';

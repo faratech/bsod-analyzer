@@ -236,8 +236,8 @@ p {
 /* Card components */
 .card {
   background: var(--glass-bg);
-  backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid var(--glass-border);
   border-radius: 0.75rem;
   box-shadow: 0 8px 32px 0 var(--shadow-color);
@@ -268,8 +268,8 @@ p {
 /* Header styles */
 .header {
   background-color: rgba(10, 10, 10, 0.8);
-  backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border-primary);
   position: sticky;
   top: 0;
@@ -448,8 +448,8 @@ p {
   text-align: center;
   border: 2px dashed rgba(59, 130, 246, 0.3);
   background: var(--upload-bg);
-  backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border-radius: 1rem;
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   cursor: pointer;
@@ -520,8 +520,8 @@ p {
   gap: 1rem;
   padding: 1rem;
   background: var(--glass-bg);
-  backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   border: 1px solid var(--glass-border);
   border-radius: 0.75rem;
   margin-bottom: 0.75rem;
@@ -1475,8 +1475,8 @@ body.mobile-menu-open .header {
   text-align: center;
   animation: featureSlideUp 0.8s ease-out backwards;
   background: rgba(26, 26, 26, 0.4);
-  backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(20px);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 1rem;
   box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
@@ -2889,8 +2889,8 @@ body.mobile-menu-open .header {
   
   /* Disable backdrop filters on mobile for performance */
   .header {
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     background-color: rgba(10, 10, 10, 0.95);
   }
   

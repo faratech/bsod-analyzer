@@ -89,6 +89,22 @@ export function clearChunkReloadGuard(win: Window = window): void {
   }
 }
 
+let optionalImports = 0;
+
+/**
+ * Loads a chunk the page can do without. If it fails (stale hash after a deploy,
+ * no network) the import just rejects: reloading would throw away the reports
+ * and files on the page, so the caller says what happened instead.
+ */
+export async function optionalImport<T>(load: () => Promise<T>): Promise<T> {
+  optionalImports++;
+  try {
+    return await load();
+  } finally {
+    optionalImports--;
+  }
+}
+
 /**
  * Vite dispatches `vite:preloadError` on window when a lazy chunk's JS or CSS
  * preload fails; the guarded reload fetches the new HTML. preventDefault()
@@ -99,6 +115,7 @@ export function clearChunkReloadGuard(win: Window = window): void {
  */
 export function installChunkPreloadRecovery(win: Window): () => void {
   const onPreloadError = (event: Event) => {
+    if (optionalImports > 0) return; // Vite rethrows to optionalImport's caller
     if (guardedReload(win)) event.preventDefault();
   };
   win.addEventListener('vite:preloadError', onPreloadError);
