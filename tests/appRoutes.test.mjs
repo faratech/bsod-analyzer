@@ -177,6 +177,33 @@ test('in-app navigation to /about#how-it-works ends scrolled to the section (iss
   window.close();
 });
 
+// The server answers /about/ and /stats/embed/ with the markup prerendered for
+// the slash-less route, so the client must render the same chrome (issue #217).
+test('a trailing slash keeps the chrome of the slash-less route (issue #217)', async () => {
+  const navClasses = async pathname => {
+    const { window } = installDom(`https://bsod.windowsforum.com${pathname}`);
+    window.scrollTo = () => {};
+    const container = window.document.getElementById('root');
+    const unmount = await mountApp(container);
+    const chrome = {
+      shell: container.firstElementChild.className,
+      header: Boolean(container.querySelector('header.header')),
+      footer: Boolean(container.querySelector('footer')),
+      links: [...container.querySelectorAll('.nav-link, .mobile-nav-link')].map(a => `${a.getAttribute('href')} ${a.className}`),
+    };
+    await unmount();
+    window.close();
+    return chrome;
+  };
+  const about = await navClasses('/about');
+  assert.ok(about.links.includes('/about nav-link active'), JSON.stringify(about.links));
+  assert.deepEqual(await navClasses('/about/'), about);
+
+  const embed = await navClasses('/stats/embed');
+  assert.deepEqual([embed.shell, embed.header, embed.footer], ['app app-embed', false, false]);
+  assert.deepEqual(await navClasses('/stats/embed/'), embed);
+});
+
 // index.html's gtag('config') must not send its own page view: the router
 // sends one per pathname (issue #347). Before, config sent one on load and
 // the router's gtag('config', ..., { page_path }) another for the same page.

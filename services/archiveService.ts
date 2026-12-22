@@ -2,7 +2,7 @@
  * Client-side service for server-side archive extraction (.7z, .rar)
  */
 
-import { handleSessionError } from '../utils/sessionManager';
+import { handleSessionError, initializeSession } from '../utils/sessionManager';
 import { dataUseHeaders } from '../utils/dataUse';
 import { ARCHIVE_EXTENSIONS } from '../shared/ingestPolicy.js';
 import { extractZipSafely } from '../utils/zipSecurity';
@@ -24,18 +24,25 @@ export async function extractArchiveServerSide(file: File): Promise<File[]> {
   const formData = new FormData();
   formData.append('file', file);
 
-  const response = await fetch('/api/extract-archive', {
+  const request = () => fetch('/api/extract-archive', {
     method: 'POST',
     credentials: 'include',
     headers: dataUseHeaders(),
     body: formData
   });
 
+  let response = await request();
+  if (response.status === 401) {
+    // An expired session is renewed and the upload retried once (issue #215).
+    const result = await response.json().catch(() => ({}));
+    if (!handleSessionError(result) || !await initializeSession(true)) {
+      throw new Error(`Your session expired. Complete the security check again, then add ${file.name} once more.`);
+    }
+    response = await request();
+  }
+
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
-    if (response.status === 401) {
-      handleSessionError(result);
-    }
     throw new Error(result.error || 'Failed to extract archive');
   }
 

@@ -8,11 +8,9 @@
 // otherwise be delivered. Extracted from server.js so it is unit-testable
 // (tests/htmlDocuments.test.mjs); server.js keeps the file reads and `res`.
 import crypto from 'crypto';
+import { normalizeRoutePath } from '../shared/routePath.js';
 
-// "/about/" -> "/about", "" or "///" -> "/".
-export function normalizeRoutePath(pathname) {
-  return String(pathname || '').replace(/\/+$/, '') || '/';
-}
+export { normalizeRoutePath };
 
 // dist/prerendered/<name>.html is served for the route "/<name>".
 export function prerenderedRouteKey(fileName) {

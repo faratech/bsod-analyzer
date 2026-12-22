@@ -21,7 +21,7 @@ import {
 } from '../shared/windbgReportFields.js';
 import { getLargeDumpSampleRanges, shouldUseLightweightAiFailover } from '../shared/windbgFailoverPolicy.js';
 import { redactPersonalIdentifiers, redactPersonalBytes, collectPersonalNamesFromBytes } from '../shared/promptRedaction.js';
-import { isPremiumTier } from './tierState';
+import { isPremiumTier, waitForTier } from './tierState';
 import { SSO_ENABLED } from './featureFlags';
 import { describeForcedCrash, describeForcedCrashParameters } from '../utils/forcedCrash';
 // Define types to match original imports
@@ -66,9 +66,39 @@ function formatBugCheckHex(code: number): string {
 }
 
 // AI-hallucinated driver names that must be sanitized from inputs and outputs
-const FAKE_DRIVERS = ['wXr', 'wEB', 'vS'] as const;
-const FAKE_DRIVER_SYS = FAKE_DRIVERS.map(d => `${d}.sys`);
 const FAKE_DRIVER_PATTERN = /\b(wXr|wEB|vS)\.sys\b/gi;
+const FAKE_CULPRIT_PATTERN = /^\s*(wXr|wEB|vS)(?:\s*\.\s*sys)?\s*$/i;
+// In prose "web" and "vs" are ordinary words ("vs .sys files"), so unless
+// ".sys" is attached only the exact invented spelling counts. No lookbehind:
+// older Safari cannot parse it.
+const FAKE_DRIVER_MENTIONS = [
+    /(^|[^\w.-])(wXr|wEB|vS)\.sys\b/gi,
+    /(^|[^\w.-])([wW][xX][rR]|wEB|vS)\b(?![.-]\w)(?:\s*\.\s*sys\b)?/g
+];
+
+// Removes the invented driver names from an AI report, except a name that the
+// dump itself contains (dumpText: its strings and module names; issue #210).
+function scrubFakeDrivers(report: AnalysisReportData, dumpText: string): void {
+    const inDump = (name: string) => new RegExp(`(^|[^\\w-])${name}\\.sys\\b`, 'im').test(dumpText);
+    const scrub = (text: string): string => typeof text !== 'string' ? text : FAKE_DRIVER_MENTIONS.reduce(
+        (out, pattern) => out.replace(pattern, (match, before: string, name: string) =>
+            inDump(name) ? match : `${before}[driver name could not be determined]`),
+        text
+    );
+    const fakeCulprit = FAKE_CULPRIT_PATTERN.exec(report.culprit);
+    report.culprit = fakeCulprit && !inDump(fakeCulprit[1])
+        ? 'Could not determine culprit driver'
+        : scrub(report.culprit);
+    report.summary = scrub(report.summary);
+    report.probableCause = scrub(report.probableCause);
+    if (Array.isArray(report.recommendations)) {
+        report.recommendations = report.recommendations.map(scrub);
+    }
+    // These are copied into the report's recommendations later on.
+    if (Array.isArray(report.hardwareError?.recommendations)) {
+        report.hardwareError.recommendations = report.hardwareError.recommendations.map(scrub);
+    }
+}
 
 function isTurnstileRequiredError(error: unknown): boolean {
     return error instanceof Error && /turnstile verification required/i.test(error.message);
@@ -1351,6 +1381,13 @@ export const analyzeDumpFiles = async (
                 }
             }
 
+            // Until sign-in resolves every visitor looks anonymous, and a premium
+            // user's WinDBG run would be skipped (issue #213).
+            if (SSO_ENABLED) {
+                await waitForTier(options?.signal);
+                throwIfAborted();
+            }
+
             // Try WinDBG server analysis first
             let windbgResult: WinDBGAnalysisResult | null = null;
             let useLightweightAiFailover = false;
@@ -1875,7 +1912,6 @@ ${getBugCheckParameterMeaning(structuredInfo.bugCheckInfo.code, [
                 }
 
                 // Fix probable cause
-                const fakeDrivers = [...FAKE_DRIVER_SYS, ...FAKE_DRIVERS];
                 if (report.probableCause) {
                     report.probableCause = report.probableCause.replace(bugcheckValuePattern, (match, prefix: string, sep: string, hex: string) => {
                         if (normalizeBugCheckHex(hex) === normalizeBugCheckHex(correctBugCheckHex)) {
@@ -1884,28 +1920,11 @@ ${getBugCheckParameterMeaning(structuredInfo.bugCheckInfo.code, [
                         console.warn(`[Analyzer] Replacing fake bug check ${hex} in probable cause`);
                         return `${prefix}${sep}${correctBugCheckHex}`;
                     });
-
-                    for (const fakeDriver of fakeDrivers) {
-                        if (report.probableCause.includes(fakeDriver)) {
-                            console.warn(`[Analyzer] Removing fake driver ${fakeDriver} from probable cause`);
-                            report.probableCause = report.probableCause.replace(new RegExp(fakeDriver + '[^\\s]*', 'gi'), '[driver name could not be determined]');
-                        }
-                    }
-                }
-
-                // Fix culprit if it's a fake driver
-                const fakeCulprits = FAKE_DRIVER_SYS;
-                if (fakeCulprits.includes(report.culprit)) {
-                    console.warn(`[Analyzer] Detected fake culprit ${report.culprit}`);
-                    // Use verified culprit from module info, or indicate unknown
-                    if (accurateModuleInfo?.culpritModule) {
-                        report.culprit = accurateModuleInfo.culpritModule;
-                    } else {
-                        report.culprit = 'Could not determine culprit driver';
-                        console.warn('[Analyzer] Could not determine real culprit from available data');
-                    }
                 }
             }
+
+            const dumpModules = [...(accurateModuleInfo?.modules ?? []), ...(structuredInfo.moduleList ?? [])];
+            scrubFakeDrivers(report, [rawExtractedStrings, ...dumpModules.map(m => m.name)].join('\n'));
 
             // === ENHANCED REPORT DATA ===
             // Add structured data for improved UI display

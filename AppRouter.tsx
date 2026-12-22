@@ -9,6 +9,7 @@ import StructuredData from './components/StructuredData';
 import ClientOnly from './components/ClientOnly';
 import { useBreadcrumbs } from './hooks/useBreadcrumbs';
 import { useAnalytics } from './hooks/useAnalytics';
+import { normalizeRoutePath } from './shared/routePath.js';
 import { ThemeProvider } from './hooks/useTheme';
 import { AuthProvider } from './hooks/useAuth';
 // Home is imported eagerly (not lazy) so the same tree renders during the
@@ -34,7 +35,7 @@ const AppContent: React.FC = () => {
     const location = useLocation();
     const { trackPageView } = useAnalytics();
     // The embed widget renders chrome-free inside third-party iframes.
-    const isEmbed = location.pathname === '/stats/embed';
+    const isEmbed = normalizeRoutePath(location.pathname) === '/stats/embed';
 
     useEffect(() => {
         // Track page views on route change

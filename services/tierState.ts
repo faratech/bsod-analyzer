@@ -8,8 +8,35 @@ export type Tier = 'anon' | 'forum' | 'premium';
 
 let currentTier: Tier = 'anon';
 
+let markTierKnown: () => void = () => {};
+const tierKnown = new Promise<void>(resolve => { markTierKnown = resolve; });
+
 export function setClientTier(tier: Tier): void {
   currentTier = tier;
+  markTierKnown();
+}
+
+// Longer than silentWhoami's 3.5 s, leaving time for the token exchange.
+const TIER_WAIT_MS = 5000;
+
+/**
+ * Resolves once AuthProvider has reported a tier, the signal aborts, or
+ * TIER_WAIT_MS passes. Running out counts as known, so later files of the same
+ * batch do not wait again. Call it only when forum sign-in is on: nothing
+ * reports a tier otherwise.
+ */
+export function waitForTier(signal?: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const timer = setTimeout(markTierKnown, TIER_WAIT_MS);
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    signal?.addEventListener('abort', done, { once: true });
+    if (signal?.aborted) done();
+    tierKnown.then(done);
+  });
 }
 
 export function getClientTier(): Tier {
