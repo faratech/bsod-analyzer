@@ -264,6 +264,10 @@ export function createExternalJobResolver({
   // Analysis whose report came back degraded, kept so a retry re-runs only the
   // AI step (stats and corpus are recorded once): jobKey -> { analysis, retryAt, expiresAt }
   const degradedRetries = new Map();
+  // Jobs whose stats and corpus row were recorded here (issue #202): a report
+  // that throws, or a degraded one whose memo expired, sends a later poll back
+  // through the upstream fetch.
+  const recorded = new Map(); // jobKey -> expiresAt
   const jobKey = job => `${job.fileHash}\u0000${job.upstreamJobId || ''}`;
 
   function completed(job, report, relatedThreads = []) {
@@ -349,8 +353,13 @@ export function createExternalJobResolver({
     const analysis = extractAnalysis(upstream);
     if (!analysis?.analysisText) return failed(job, 'empty_analysis');
     await cacheAnalysis(job.fileHash, analysis);
-    recordStats(job, analysis);
-    recordCorpus(job, upstream);
+    const key = jobKey(job);
+    if (!recorded.has(key)) {
+      // Outlasts the uid, which answers polls for at most this long.
+      recorded.set(key, now() + Math.max(resultTtlMs, deadlineMs));
+      recordStats(job, analysis);
+      recordCorpus(job, upstream);
+    }
     return await reportFrom(job, {
       windbgOutput: analysis.analysisText,
       analysisSignalText: analysis.analysisSignalText,
@@ -395,6 +404,9 @@ export function createExternalJobResolver({
     }
     for (const [key, retry] of degradedRetries) {
       if (retry.expiresAt + degradedRetryMs <= at) degradedRetries.delete(key);
+    }
+    for (const [key, expiresAt] of recorded) {
+      if (expiresAt <= at) recorded.delete(key);
     }
   }
 

@@ -326,3 +326,15 @@ test('corrupt dictionary registry entry is repaired instead of crash-looping boo
   assert.equal(fake.values.get(registryKey).length, 32 * 1024);
   assert.equal((await getCachedAnalysis(hash)).windbgOutput.length, windbgOutput.length);
 });
+
+test('a miss after a flush or eviction corrects the known-cached map (issue #212)', async () => {
+  const fake = createFakeClients();
+  initCache({ redisClient: fake.redisClient, analysisClient: fake.analysisClient });
+  await initCacheCompression({ dictionaryPath: '/nonexistent/dictionary', writesEnabled: false });
+  const hash = '2222333344445555';
+  await setCachedAnalysis(hash, { windbgOutput: 'x' });
+  assert.equal(await isAnalysisCached(hash), true);
+  fake.values.clear();
+  assert.equal(await getCachedAnalysis(hash), null);
+  assert.equal(await isAnalysisCached(hash), false);
+});

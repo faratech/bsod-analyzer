@@ -104,3 +104,50 @@ test('a lower-priority caller is admitted only under its share of the budget, ev
     assert.equal(budget.tryReserve(100, { fraction }), null, String(fraction));
   }
 });
+
+// Issue #211: a response without service_tier was only in the local tally, which
+// a Usage API refresh absorbs although the org total counts free traffic only.
+const reply = (total, tier = null) => ({ text: '{}', serviceTier: tier, usageMetadata: total ? { totalTokenCount: total } : undefined });
+
+test('tokens served without a tier stay in the projection across org refreshes (issue #211)', () => {
+  const budget = createOpenAIFreeBudget({ dailyCap: CAP, safetyBuffer: BUFFER, now: fixedClock });
+  const usage = budget.recordAttempt(reply(30_000));
+  assert.deepEqual([usage.used, usage.free, usage.billed], [30_000, false, false]);
+  budget.setOrgUsage(1_000_000, budget.localUsed());
+  assert.equal(budget.projected(0), 1_030_000);
+  budget.recordAttempt(reply(5_000, 'incentivized-tier'));
+  assert.equal(budget.projected(0), 1_035_000);
+});
+
+test('one missing tier keeps the free route open, a sustained run closes it for the day (issue #211)', () => {
+  let clock = new Date('2026-10-30T12:00:00Z');
+  const budget = createOpenAIFreeBudget({ dailyCap: CAP, safetyBuffer: BUFFER, now: () => clock });
+  const open = () => { const r = budget.tryReserve(20_000); budget.release(r); return r !== null; };
+  budget.recordAttempt(reply(40_000));
+  assert.equal(open(), true, 'one response proves nothing');
+
+  // A confirmed free response restarts the allowance.
+  budget.recordAttempt(reply(200_000));
+  budget.recordAttempt(reply(1_000, 'incentivized-tier'));
+  budget.recordAttempt(reply(200_000));
+  assert.equal(open(), true);
+
+  budget.recordAttempt(reply(50_000));
+  assert.equal(open(), false, '250k tokens in a row without a tier');
+  clock = new Date('2026-10-31T00:01:00Z');
+  assert.equal(open(), true, 'the next UTC day starts afresh');
+});
+
+test('responses with neither tier nor usage are bounded too; failed calls are not counted (issue #211)', () => {
+  const budget = createOpenAIFreeBudget({ dailyCap: CAP, safetyBuffer: BUFFER, now: fixedClock });
+  for (let i = 0; i < 50; i += 1) budget.recordAttempt(new Error('timed out'));
+  assert.equal(budget.projected(0), 0);
+  let served = 0;
+  while (served < 100 && budget.tryReserve(1)) { budget.recordAttempt(reply(0)); served += 1; }
+  assert.equal(served, 10);
+});
+
+test('server.js records OpenAI attempts through the budget (issue #211)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  assert.match(await readFile(new URL('../server.js', import.meta.url), 'utf8'), /openAIFreeBudget\.recordAttempt\(responseOrError\)/);
+});

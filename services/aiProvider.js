@@ -2,7 +2,7 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 export const DEEPSEEK_V4_FLASH_MODEL = 'deepseek-v4-flash';
 export const DEFAULT_DEEPSEEK_API_BASE_URL = 'https://api.deepseek.com';
 
-const TRANSIENT_DEEPSEEK_STATUSES = new Set([429, 500, 503]);
+const TRANSIENT_DEEPSEEK_STATUSES = new Set([429, 500, 502, 503, 504]);
 // Reasoning effort levels this client is willing to send. 'high' and 'max' are the
 // values it has always used; the lower levels exist so an operator can trade depth
 // for latency when reasoning is overrunning the request timeout.
@@ -120,12 +120,33 @@ async function readDeepSeekError(response) {
   return bounded || `DeepSeek request failed with HTTP ${response.status}`;
 }
 
-function retryDelayMs(response, attempt) {
-  const retryAfter = Number.parseFloat(response.headers?.get?.('retry-after') || '');
-  if (Number.isFinite(retryAfter) && retryAfter >= 0) {
-    return Math.min(retryAfter * 1000, 2_000);
-  }
-  return Math.min(250 * (2 ** attempt), 2_000);
+// Retry-After in ms, from delta seconds or an HTTP-date; undefined without a
+// usable one.
+function retryAfterMsOf(response) {
+  const raw = String(response.headers?.get?.('retry-after') ?? '').trim();
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Math.round(Number(raw) * 1000);
+  const at = /^[a-z]/i.test(raw) ? Date.parse(raw) : NaN;
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
+}
+
+// The longest Retry-After an adapter waits out. The DeepSeek leg waits longer:
+// it is the last one of the chain, so giving up on it fails the request, while
+// the others only fall through to the next provider.
+const MAX_RETRY_WAIT_MS = 2_000;
+const MAX_FINAL_RETRY_WAIT_MS = 10_000;
+// Time a retry still needs after the wait to be worth starting.
+const MIN_RETRY_ATTEMPT_MS = 5_000;
+
+// How long to wait before the next attempt, or null when there should be none:
+// attempts are used up, or the provider asked for more time than this leg may
+// wait. Retrying earlier than asked would only be refused again (issue #207).
+function retryDelayMs(response, attempt, maxRetries, { maxWaitMs = MAX_RETRY_WAIT_MS, remainingMs } = {}) {
+  if (attempt >= maxRetries) return null;
+  const retryAfter = retryAfterMsOf(response);
+  if (retryAfter === undefined) return Math.min(250 * (2 ** attempt), 2_000);
+  if (retryAfter > maxWaitMs) return null;
+  if (remainingMs && retryAfter + MIN_RETRY_ATTEMPT_MS > remainingMs()) return null;
+  return retryAfter;
 }
 
 // Sum of two normalized usage blocks (issue #260): a retried call reports the
@@ -158,8 +179,18 @@ function chatUsageMetadata(usage = {}) {
   };
 }
 
-function wait(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+// Ends early when the signal aborts; the next fetch then rejects with the abort.
+function wait(ms, signal) {
+  return new Promise(resolve => {
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 }
 
 export async function generateDeepSeekContent(request, {
@@ -170,6 +201,8 @@ export async function generateDeepSeekContent(request, {
   reasoningEffort = 'high',
   thinkingEnabled = true,
   signal,
+  // What is left of this leg's time, in ms (server/aiDeadline.js).
+  remainingMs,
   sleepImpl = wait,
   // Usage already consumed by an earlier attempt of this call (internal).
   priorUsage
@@ -246,12 +279,13 @@ export async function generateDeepSeekContent(request, {
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || attempt >= maxRetries) {
         break;
       }
-      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000));
+      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000), signal);
       continue;
     }
 
     if (response.ok) break;
-    if (!TRANSIENT_DEEPSEEK_STATUSES.has(response.status) || attempt >= maxRetries) {
+    const delayMs = TRANSIENT_DEEPSEEK_STATUSES.has(response.status) ? retryDelayMs(response, attempt, maxRetries, { maxWaitMs: MAX_FINAL_RETRY_WAIT_MS, remainingMs }) : null;
+    if (delayMs === null) {
       const message = await readDeepSeekError(response);
       throw new AIProviderError(message, {
         code: response.status === 401 ? 'AI_AUTH_FAILED' : 'AI_UPSTREAM_ERROR',
@@ -259,7 +293,7 @@ export async function generateDeepSeekContent(request, {
         retryable: TRANSIENT_DEEPSEEK_STATUSES.has(response.status)
       });
     }
-    await sleepImpl(retryDelayMs(response, attempt));
+    await sleepImpl(delayMs, signal);
   }
 
   if (lastNetworkError) {
@@ -419,12 +453,13 @@ export async function generateOpenRouterContent(request, {
     } catch (error) {
       lastNetworkError = error;
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || attempt >= maxRetries) break;
-      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000));
+      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000), signal);
       continue;
     }
 
     if (response.ok) break;
-    if (!TRANSIENT_OPENROUTER_STATUSES.has(response.status) || attempt >= maxRetries) {
+    const delayMs = TRANSIENT_OPENROUTER_STATUSES.has(response.status) ? retryDelayMs(response, attempt, maxRetries) : null;
+    if (delayMs === null) {
       const message = await readDeepSeekError(response); // same shape: {error:{message}} or text
       throw new AIProviderError(message, {
         code: response.status === 401 ? 'AI_AUTH_FAILED' : 'AI_UPSTREAM_ERROR',
@@ -432,7 +467,7 @@ export async function generateOpenRouterContent(request, {
         retryable: TRANSIENT_OPENROUTER_STATUSES.has(response.status)
       });
     }
-    await sleepImpl(retryDelayMs(response, attempt));
+    await sleepImpl(delayMs, signal);
   }
 
   if (lastNetworkError) {
@@ -657,7 +692,7 @@ export async function generateOpenAIContent(request, {
     } catch (error) {
       lastNetworkError = error;
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || attempt >= maxRetries) break;
-      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000));
+      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000), signal);
       continue;
     }
 
@@ -678,7 +713,8 @@ export async function generateOpenAIContent(request, {
         retryable: false
       });
     }
-    if (!TRANSIENT_OPENAI_STATUSES.has(response.status) || attempt >= maxRetries) {
+    const delayMs = TRANSIENT_OPENAI_STATUSES.has(response.status) ? retryDelayMs(response, attempt, maxRetries) : null;
+    if (delayMs === null) {
       const message = await readDeepSeekError(response); // same {error:{message}} shape
       throw new AIProviderError(message, {
         code: response.status === 401 || response.status === 403 ? 'AI_AUTH_FAILED' : 'AI_UPSTREAM_ERROR',
@@ -686,7 +722,7 @@ export async function generateOpenAIContent(request, {
         retryable: TRANSIENT_OPENAI_STATUSES.has(response.status)
       });
     }
-    await sleepImpl(retryDelayMs(response, attempt));
+    await sleepImpl(delayMs, signal);
   }
 
   if (lastNetworkError) {
@@ -757,10 +793,6 @@ export async function generateOpenAIContent(request, {
 const EXPERIENTIAL_QUOTA_SIGNAL = /quota|credit|insufficient|billing|exhaust|daily|hourly|per\s*(?:day|hour)|free[\s-]*tier/i;
 const PRE_CONNECT_NETWORK_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
 
-function retryAfterMsOf(response) {
-  const seconds = Number.parseFloat(response.headers?.get?.('retry-after') || '');
-  return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : undefined;
-}
 export async function generateExperientialContent(request, {
   apiKey,
   baseUrl = DEFAULT_EXPERIENTIAL_BASE_URL,
@@ -851,7 +883,7 @@ export async function generateExperientialContent(request, {
     } catch (error) {
       lastNetworkError = error;
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || attempt >= maxRetries) break;
-      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000));
+      await sleepImpl(Math.min(250 * (2 ** attempt), 2_000), signal);
       continue;
     }
 
@@ -862,8 +894,9 @@ export async function generateExperientialContent(request, {
       const message = errorPayload?.error?.message || errorPayload?.message || `Experiential request failed with HTTP ${response.status}`;
       const signal = `${errorPayload?.error?.code || ''} ${errorPayload?.error?.type || ''} ${message}`;
       if (response.status === 429 && !EXPERIENTIAL_QUOTA_SIGNAL.test(signal)) {
-        if (attempt < maxRetries) {
-          await sleepImpl(retryDelayMs(response, attempt));
+        const delayMs = retryDelayMs(response, attempt, maxRetries);
+        if (delayMs !== null) {
+          await sleepImpl(delayMs, signal);
           continue;
         }
         throw fail(String(message).slice(0, 500), {
@@ -894,17 +927,19 @@ export async function generateExperientialContent(request, {
       });
     }
     // A 5xx may come after processing: count its usage, or the attempt.
-    const failedUsage = await readFailedUsage(attempt >= maxRetries ? response.clone() : response);
+    const delayMs = retryDelayMs(response, attempt, maxRetries);
+    const failedUsage = await readFailedUsage(delayMs === null ? response.clone() : response);
     if (failedUsage) retriedUsage = addUsageMetadata(retriedUsage, failedUsage);
     else unmeteredAttempts += 1;
-    if (attempt >= maxRetries) {
+    if (delayMs === null) {
       throw fail(await readDeepSeekError(response), {
         code: 'AI_UPSTREAM_ERROR',
         status: response.status,
-        retryable: false
+        // Stopped only because the provider asked for a longer wait.
+        retryable: attempt < maxRetries
       });
     }
-    await sleepImpl(retryDelayMs(response, attempt));
+    await sleepImpl(delayMs, signal);
   }
 
   if (lastNetworkError) {

@@ -340,3 +340,25 @@ test('cleaning forum results stays linear on a long unclosed "<" run (issue #152
   assert.ok(threads[0].snippet.startsWith('0x133 in nvlddmkm <<<'));
   assert.ok(threads[0].snippet.length <= 181);
 });
+
+test('two- and three-letter modules match as whole words, without prose matches (issue #205)', () => {
+  const ids = (keys, rows) => rankRelatedResults(
+    rows.map(([title, text = ''], i) => ({ id: `thread-${i + 1}`, title, text, url: `https://windowsforum.com/x.${i + 1}/` })), keys, 20
+  ).map(t => [t.threadId, t.match]).sort((a, b) => a[0] - b[0]);
+
+  assert.deepEqual(ids({ code: '0x133', name: null, module: 'usb' }, [
+    ['Crash in usb.sys'],
+    ['Stack shows usb!DoWork+0x12'],
+    ['Dump', 'MODULE_NAME: usb IMAGE_NAME: x'],
+    ['Stop 0x133 after plugging in, usb is the culprit'],
+    ['My USB stick is slow'],
+    ['usbhub.sys crash'],
+    ['usb-c dock and my.usb.sys'],
+    ['Stop 0x133 with usbport.sys']
+  ]), [[1, 'module'], [2, 'module'], [3, 'module'], [4, 'code+module'], [8, 'code']]);
+
+  // With an extension, that file name is what counts.
+  assert.deepEqual(ids({ code: null, name: null, module: 'afd.sys' }, [
+    ['afd.sys BSOD'], ['afd!AfdSend'], ['the AfD party'], ['xafd.sys']
+  ]), [[1, 'module'], [2, 'module']]);
+});
