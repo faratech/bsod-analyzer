@@ -601,7 +601,7 @@ export function extractModuleList(buffer: ArrayBuffer, strings: string): ModuleI
     
     // First try minidump module stream for accurate data
     const view = new DataView(buffer);
-    if (view.getUint32(0, true) === 0x504D444D) { // MDMP
+    if (buffer.byteLength >= 32 && view.getUint32(0, true) === 0x504D444D) { // MDMP
         try {
             const parser = new MinidumpParser(buffer);
             const minidumpModules = parser.getModules();

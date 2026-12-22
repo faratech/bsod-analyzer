@@ -611,3 +611,33 @@ test('a kernel dump header gives its registers whatever the context flags', asyn
   assert.equal(context.rsp, 0xffff8a0c5c2f6f48n);
   assert.equal(context.cr3, 0x1ad000n);
 });
+
+test('dumps cut anywhere in their first bytes never throw (issue #195)', async () => {
+  const parser = await loadDumpParser();
+  const { parseDumpFile } = await loadTsModule('utils/kernelDumpModuleParser.ts');
+  for (const [name, whole] of [
+    ['MDMP', buildMinidump({ exceptionCode: 0x80000003, exceptionInformation: [0x1a, 2, 1, 0x1000, 0] })],
+    ['PAGEDU64', buildPagedu64({ code: 0xD1, size: 0x2100 })],
+    ['PAGEDUMP', buildPagedump32({ code: 0x50, params: [1, 0, 0, 0] })],
+  ]) {
+    const sizes = [...Array(80).keys(), 0xFFF, 0x1000, 0x1FFF, 0x2000, 0x203F, 0x2040].filter(n => n <= whole.byteLength);
+    for (const size of sizes) {
+      const buffer = whole.slice(0, size);
+      for (const read of ['extractDumpHeader', 'extractExceptionInfo', 'extractBugCheckInfo', 'extractThreadContext']) {
+        assert.doesNotThrow(() => parser[read](buffer), `${name} ${size} bytes: ${read}`);
+      }
+      assert.doesNotThrow(() => parser.extractModuleList(buffer, ''), `${name} ${size} bytes: extractModuleList`);
+      assert.doesNotThrow(() => parser.getStructuredDumpInfo(buffer, ''), `${name} ${size} bytes: getStructuredDumpInfo`);
+      assert.doesNotThrow(() => parseDumpFile(buffer), `${name} ${size} bytes: parseDumpFile`);
+    }
+  }
+});
+
+test('a kernel dump header with code 0 records no bug check, and a live dump code is kept (issue #197)', async () => {
+  const { parseDumpFile } = await loadTsModule('utils/kernelDumpModuleParser.ts');
+  const none = parseDumpFile(buildPagedu64({ code: 0, size: 0x4000 }));
+  assert.ok(none, 'the rest of the dump still parses');
+  assert.equal(none.bugCheck, null);
+  const live = parseDumpFile(buildPagedu64({ code: 0x141, params: [1, 2, 3, 4], size: 0x4000 }));
+  assert.deepEqual(live.bugCheck, { code: 0x141, name: 'VIDEO_ENGINE_TIMEOUT_DETECTED', parameters: [1n, 2n, 3n, 4n] });
+});

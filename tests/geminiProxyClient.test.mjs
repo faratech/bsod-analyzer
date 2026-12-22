@@ -778,6 +778,25 @@ test('the shared prompt lists the documented WHEA sources and access types', asy
   assert.doesNotMatch(LOCAL_DUMP_PREFIX, /2 or 8: Execute/);
 });
 
+test('a kernel dump header without a bug check never yields STOP 0x0 in the report (issue #197)', async t => {
+  installBrowserStubs(t);
+  installUploadStub('fail');
+  const { analyzeDumpFiles } = await loadProxy();
+  const reportFor = async (code, text) => {
+    const bytes = new Uint8Array(0x2100);
+    bytes.set(new TextEncoder().encode('PAGEDU64'));
+    new DataView(bytes.buffer).setUint32(0x38, code, true);
+    globalThis.fetch = async url => String(url).includes('generateContent') ? json(200, { text }) : json(404, {});
+    return (await analyzeOne(analyzeDumpFiles, dumpFile({ file: new File([bytes], 'crash.dmp') }))).report;
+  };
+  const answer = JSON.stringify({ summary: 's', probableCause: 'p', culprit: 'x.sys', recommendations: ['r'] });
+  assert.equal((await reportFor(0, answer)).bugCheck, undefined);
+  assert.equal((await reportFor(0xD1, answer)).bugCheck.code, '0x000000D1');
+  // An unreadable AI answer falls back to the dump's own bug check, when there is one.
+  assert.doesNotMatch((await reportFor(0, 'not json at all')).summary, /UNKNOWN|0x0/i);
+  assert.match((await reportFor(0xD1, 'not json at all')).summary, /DRIVER_IRQL_NOT_LESS_OR_EQUAL/);
+});
+
 test('names revealed only beyond the strings cap are still redacted in both fallback prompts (issue #367)', async t => {
   const filler = Array.from({ length: 800 }, (_, i) => `filler string number ${i} abcdefghij\0`).join('');
   const local = minidumpWithStack(0x40000, new Uint8Array(0x400).fill(0xcc));
