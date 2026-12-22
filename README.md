@@ -27,7 +27,7 @@ If the WinDBG server is unavailable, the analyzer falls back to local analysis o
 
 ## 🚀 Quick start
 
-Needs Node.js `^22.19.0 || >=24.6.0` and npm 11.
+Needs Node.js `^22.19.0 || >=24.6.0` and npm 11 or 12.
 
 ```bash
 git clone https://github.com/faratech/bsod-analyzer.git
