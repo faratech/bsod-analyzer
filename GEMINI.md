@@ -8,7 +8,7 @@ This project uses Node.js and npm for dependency management and script execution
 
 **Prerequisites:**
 *   Node.js 22+
-*   npm 11
+*   npm 11 or 12
 *   Google Cloud account (for deployment)
 *   Gemini API key from [Google AI Studio](https://aistudio.google.com/)
 

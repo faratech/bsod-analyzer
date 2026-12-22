@@ -1,8 +1,8 @@
 # Build stage
-ARG NODE_IMAGE=node:26.3.1-alpine3.24
+ARG NODE_IMAGE=node:26.15.1-alpine3.24
 FROM ${NODE_IMAGE} AS builder
 
-ARG NPM_VERSION=11.17.0
+ARG NPM_VERSION=12.2.3
 WORKDIR /app
 
 RUN npm install -g npm@${NPM_VERSION}
@@ -25,7 +25,7 @@ RUN npm run build
 # Production stage
 FROM ${NODE_IMAGE}
 
-ARG NPM_VERSION=11.17.0
+ARG NPM_VERSION=12.2.3
 WORKDIR /app
 
 # Install dumb-init for proper signal handling
