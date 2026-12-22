@@ -166,6 +166,9 @@ export function createArchiveDumpExtractor({
       if (/^\s*l/.test(line)) {
         throw new Error('Archive contains symbolic links, which are not supported');
       }
+      if (/^\s*h/.test(line)) {
+        throw new Error('Archive contains hard links, which are not supported');
+      }
       const columns = line.trim().split(/\s+/);
       // Expected bsdtar -tvf shape: mode links owner group size date... name
       const size = Number.parseInt(columns[4], 10);
@@ -203,6 +206,12 @@ export function createArchiveDumpExtractor({
         const lstat = fsImpl.lstatSync(fullPath);
         if (lstat.isSymbolicLink()) {
           console.warn('[Archive] Symlink entry rejected:', fullPath);
+          continue;
+        }
+        // A hard link can name a file outside the extract dir, and realpath()
+        // cannot tell. Directories always have more than one link.
+        if (lstat.isFile() && lstat.nlink > 1) {
+          console.warn('[Archive] Hard-linked entry rejected:', fullPath);
           continue;
         }
 

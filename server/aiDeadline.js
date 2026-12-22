@@ -51,8 +51,9 @@ export function createAIDeadline({
     notProcessed: true
   });
 
-  // Runs one provider leg: operation(signal) gets a signal aborted when the
-  // leg's capped time runs out, and the leg rejects with Error(message) then
+  // Runs one provider leg: operation(signal, remainingMs) gets a signal aborted
+  // when the leg's capped time runs out and a function returning what is left of
+  // it, and the leg rejects with Error(message) then
   // (the "timed out" wording the chain's catch blocks already map to
   // AI_TIMEOUT). Throws timeoutError() without starting the leg when too
   // little of the budget remains. `{ nonFinal: true }` marks a leg the chain
@@ -60,6 +61,8 @@ export function createAIDeadline({
   async function runLeg(legMs, operation, message, options = {}) {
     if (!canStart(options)) throw timeoutError();
     const ms = legTimeoutMs(legMs, options);
+    const legEndsAt = now() + ms;
+    const legRemainingMs = () => Math.max(0, legEndsAt - now());
     const controller = new AbortController();
     let timer;
     const timedOut = new Promise((_, reject) => {
@@ -69,7 +72,7 @@ export function createAIDeadline({
       }, ms);
       timer.unref?.();
     });
-    const pending = Promise.resolve().then(() => operation(controller.signal));
+    const pending = Promise.resolve().then(() => operation(controller.signal, legRemainingMs));
     pending.catch(() => {});
     try {
       return await Promise.race([pending, timedOut]);

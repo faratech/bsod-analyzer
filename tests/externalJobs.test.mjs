@@ -540,3 +540,61 @@ test('forget matches the reuse entry by upstream job, whichever uid the job was 
   reuse.forget(reissued);
   assert.equal(recent.has(JOB.fileHash), false);
 });
+
+// Issue #202: a report that throws sends the next poll back through the
+// upstream fetch, which recorded the same job's stats and corpus row again.
+function recordingHarness({ generateReport, now }) {
+  const calls = { stats: 0, corpus: 0 };
+  const resolver = createExternalJobResolver({
+    getUpstreamJob: async () => ({ status: 'done', result: 'kd> !analyze -v' }),
+    mapUpstreamStatus: MAP,
+    extractAnalysis: upstream => ({ analysisText: upstream.result, analysisSignalText: '', structured: {} }),
+    loadCachedAnalysis: async () => null,
+    cacheAnalysis: async () => true,
+    generateReport,
+    recordStats: () => { calls.stats += 1; },
+    recordCorpus: () => { calls.corpus += 1; },
+    deadlineMs: 15 * 60 * 1000,
+    degradedRetryMs: 60 * 1000,
+    now,
+    logger: { warn() {} }
+  });
+  return { resolver, calls };
+}
+
+test('stats and corpus are recorded once per job while its report keeps throwing (issue #202)', async () => {
+  let failing = true;
+  let clock = 1_000_000;
+  const { resolver, calls } = recordingHarness({
+    now: () => clock,
+    generateReport: async () => {
+      if (failing) throw new Error('report generation busy');
+      return { summary: 'ok' };
+    }
+  });
+  const job = { uid: 'APIv2.r'.padEnd(30, 'r'), ...JOB, acceptedAt: clock };
+  await assert.rejects(resolver.resolve(job), /busy/);
+  assert.deepEqual(calls, { stats: 1, corpus: 1 }, 'recorded although there is no report');
+  await assert.rejects(resolver.resolve(job), /busy/);
+  resolver.prune(clock + 60 * 60 * 1000);
+  failing = false;
+  assert.equal((await resolver.resolve(job)).status, 'completed');
+  assert.deepEqual(calls, { stats: 1, corpus: 1 });
+
+  // Another job for the same dump is its own row.
+  await resolver.resolve({ ...job, upstreamJobId: 'job-8' });
+  assert.deepEqual(calls, { stats: 2, corpus: 2 });
+});
+
+test('regenerating a degraded report after the deadline records nothing again (issue #202)', async () => {
+  let clock = 1_000_000;
+  const { resolver, calls } = recordingHarness({
+    now: () => clock,
+    generateReport: async () => ({ summary: 'degraded', aiAvailable: false })
+  });
+  const job = { uid: 'APIv2.d'.padEnd(30, 'd'), ...JOB, acceptedAt: clock - 15 * 60 * 1000 };
+  await resolver.resolve(job);
+  clock += 61_000;
+  await resolver.resolve(job);
+  assert.deepEqual(calls, { stats: 1, corpus: 1 });
+});

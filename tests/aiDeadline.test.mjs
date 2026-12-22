@@ -69,6 +69,17 @@ test('a leg that finishes in time resolves with its value', async () => {
   assert.equal(await deadline.runLeg(1_000, async () => 'ok', 'x timed out'), 'ok');
 });
 
+test('runLeg tells the operation what is left of its own leg (issue #207)', async () => {
+  let clock = 0;
+  const deadline = createAIDeadline({ budgetMs: 90_000, now: () => clock });
+  const seen = await deadline.runLeg(120_000, async (_signal, remainingMs) => {
+    const before = remainingMs();
+    clock += 20_000;
+    return [before, remainingMs()];
+  }, 'x timed out', { nonFinal: true });
+  assert.deepEqual(seen, [60_000, 40_000]);
+});
+
 test('runLeg refuses to start a leg once too little of the budget remains', async () => {
   let clock = 0;
   const deadline = createAIDeadline({ budgetMs: 10_000, minLegMs: 5_000, now: () => clock });

@@ -450,6 +450,7 @@ export async function getCachedAnalysis(fileHash) {
       return await decodeAnalysisValue(cached);
     }
 
+    knownCached.delete(fileHash); // flushed or evicted since it was confirmed (issue #212)
     console.log(`[Cache] Analysis cache MISS for hash ${fileHash.substring(0, 12)}...`);
     return null;
   } catch (error) {

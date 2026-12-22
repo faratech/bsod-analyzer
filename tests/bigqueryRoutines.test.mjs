@@ -47,6 +47,18 @@ function compileWindowsRelease(sql) {
   };
 }
 
+test('norm_manufacturer matches names, not parts of other words (issue #432)', () => {
+  const body = routines.match(/FUNCTION `[^`]*\.norm_manufacturer`[\s\S]*?CASE([\s\S]*?)\n\s*END/)[1];
+  const arms = [...body.matchAll(/REGEXP_CONTAINS\(LOWER\((?:TRIM\()?m\)?\), r'([^']*)'\) THEN '([^']*)'/g)].map(([, re, label]) => [new RegExp(re), label]);
+  assert.equal(arms.length, (body.match(/\bWHEN\b/g) || []).length, 'every arm was read');
+  const norm = m => arms.find(([re]) => re.test(m.trim().toLowerCase()))?.[1] ?? 'Other';
+  for (const [name, expected] of [
+    ['Patriot Memory', 'Other'], ['Pegasus Astro', 'Other'], ['Intelligent Memory', 'Other'], ['Epicor', 'Other'],
+    ['Riot Games', 'Riot (Vanguard)'], ['ASUSTeK Computer Inc.', 'ASUS'], ['ASUS', 'ASUS'], ['Intel(R) Corporation', 'Intel'],
+    ['Intel', 'Intel'], ['MSI', 'MSI'], ['Micro-Star International', 'MSI'], ['Epic Games', 'Epic (EasyAntiCheat)'], ['Not identified', 'Unknown'],
+  ]) assert.equal(norm(name), expected, name);
+});
+
 test('windows_release labels GA 26H2/26H1 by name, not Insider (issue #372)', () => {
   const release = compileWindowsRelease(routines);
   const cases = [

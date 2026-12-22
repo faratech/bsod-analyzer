@@ -200,6 +200,38 @@ test('selectAnalyzableDump picks the first dump that passes strict validation (#
   assert.equal(selection.skipped[0].code, 'UNSUPPORTED_DUMP_TYPE');
 });
 
+// Issue #204: realpath() of a hard link stays inside the extract dir although
+// its content is another file's.
+test('a hard-linked entry is never returned as a dump (issue #204)', async () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'bsod-outside-'));
+  try {
+    const secret = path.join(outside, 'secret.dmp');
+    fs.writeFileSync(secret, makeDump());
+    const run = async (_bin, args) => {
+      if (args[0] !== 'x') return { stdout: 'Path = evil.dmp\nSize = 65536\n' };
+      const out = args.find(arg => arg.startsWith('-o')).slice(2);
+      fs.linkSync(secret, path.join(out, 'evil.dmp'));
+      fs.mkdirSync(path.join(out, 'dir', 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(out, 'dir', 'good.dmp'), makeDump());
+      return { stdout: '' };
+    };
+    const dumps = await makeExtractor({ run }).extractDumps(Buffer.alloc(65536), 'u.7z', '7z');
+    assert.deepEqual(dumps.map(d => d.sourcePath), ['dir/good.dmp']);
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('a rar listing with a hard link is rejected before extraction (issue #204)', async () => {
+  const commands = [];
+  const run = async (_bin, args) => {
+    commands.push(args[0]);
+    return { stdout: args[0] === 'tf' ? 'evil.dmp' : 'hrw-r--r--  0 0 0 0 Jan 1 00:00 evil.dmp link to other.dmp' };
+  };
+  await assert.rejects(makeExtractor({ run }).extractDumps(Buffer.alloc(1024), 'u.rar', 'rar'), /hard links/);
+  assert.ok(!commands.includes('xf'));
+});
+
 test('selectAnalyzableDump returns the first dump\'s rejection when none passes (#275)', () => {
   const selection = selectAnalyzableDump([
     { fileName: 'one32.dmp', buffer: make32BitPageDump() },
