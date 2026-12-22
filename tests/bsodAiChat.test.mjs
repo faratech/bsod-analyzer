@@ -65,7 +65,7 @@ function installDom() {
   requests.length = 0;
   globalThis.fetch = async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : undefined;
-    requests.push({ url, method: init.method, headers: init.headers, credentials: init.credentials, body });
+    requests.push({ url, method: init.method, headers: init.headers, credentials: init.credentials, body, signal: init.signal });
     const reply = script[url];
     const next = typeof reply === 'function' ? reply(body) : reply;
     // `sse`: a list of [event, data] pairs sent as a stream, one per read; `hold` waits on a promise before the next.
@@ -103,13 +103,13 @@ const FILE = {
   report: { summary: 'A driver crashed', probableCause: 'bad.sys touched freed memory', culprit: 'bad.sys', recommendations: ['Update bad.sys'], bugCheckCode: '0xD1', bugCheckName: 'DRIVER_IRQL_NOT_LESS_OR_EQUAL' },
 };
 
-async function open(statusJson) {
+async function open(statusJson, files = [FILE]) {
   const dom = installDom();
   script = {
     '/api/bsod-ai/status': { json: { enabled: true, pass: true, limit: 8, windowMinutes: 60, model: 'gpt-6-luna', ...statusJson } },
   };
   const container = dom.window.document.getElementById('root');
-  const view = h.mount(container, { files: [FILE], onClose: () => {} });
+  const view = h.mount(container, { files, onClose: () => {} });
   view.unmount = track(view.unmount);
   await view.render();
   await h.act(async () => { await new Promise(r => setTimeout(r, 20)); });
@@ -326,4 +326,95 @@ test('a streamed answer shows bold only once its closing marker has arrived', as
   await settle();
   assert.equal([...container.querySelectorAll('.ai-gm')].at(-1).querySelector('strong').textContent, 'bad.sys');
   await view.unmount();
+});
+
+// A widget that solves again on every reset, like the real one with execution: 'render'.
+async function openUnverified() {
+  const widget = { solves: 0 };
+  const opened = open({ pass: false });
+  // installDom() ran synchronously inside open(), before the widget looks for the API.
+  const solve = options => { widget.solves += 1; if (widget.solves < 50) setTimeout(() => options.callback('token'), 1); };
+  let options;
+  globalThis.window.document.head.innerHTML = '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>';
+  globalThis.window.turnstile = { render: (_el, o) => { options = o; solve(o); return 'w1'; }, reset: () => solve(options), remove: () => {} };
+  const result = await opened;
+  return { ...result, widget };
+}
+const passes = () => requests.filter(r => r.url === '/api/bsod-ai/pass').length;
+const wait = ms => h.act(async () => { await new Promise(r => setTimeout(r, ms)); });
+
+test('a refused security check does not loop: it waits for the visitor, except for one fresh token', async () => {
+  const limited = await openUnverified();
+  script['/api/bsod-ai/pass'] = { status: 429, json: { error: 'Too many requests' } };
+  await wait(300);
+  assert.equal(passes(), 1, 'a rate limit is not retried');
+  const retry = [...limited.container.querySelectorAll('button')].find(b => b.textContent === 'Retry security check');
+  assert.ok(retry);
+  script['/api/bsod-ai/pass'] = { json: { success: true } };
+  await h.act(async () => { retry.dispatchEvent(new limited.dom.window.MouseEvent('click', { bubbles: true })); });
+  await wait(50);
+  assert.equal(passes(), 2);
+  assert.equal(limited.container.querySelector('.ai-verify'), null, 'the check is done');
+  await limited.view.unmount();
+
+  const spent = await openUnverified();
+  script['/api/bsod-ai/pass'] = { status: 400, json: { code: 'TURNSTILE_FAILED', error: 'x', 'error-codes': ['timeout-or-duplicate'] } };
+  await wait(300);
+  assert.equal(passes(), 2, 'a spent token is replaced once');
+  await spent.view.unmount();
+});
+
+test('a long conversation sends only the turns the server uses', async () => {
+  const { dom, container, view } = await open({});
+  script['/api/bsod-ai/ask'] = { json: { success: true, answer: 'Yes.', evidence: [], remaining: 5 } };
+  for (let i = 0; i < 5; i += 1) await typeAndSend(dom, container, `Which driver is it ${i}?`);
+  const last = requests.filter(r => r.url === '/api/bsod-ai/ask').at(-1);
+  assert.equal(last.body.history.length, 6);
+  assert.equal(last.body.history.at(-1).role, 'assistant');
+  await view.unmount();
+});
+
+test('switching to another crash mid-answer cancels it and starts clean', async () => {
+  const { dom, container, view } = await open({}, [FILE, { ...FILE, id: 'f2', displayName: 'second.dmp', fileHash: 'b'.repeat(64) }]);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  script['/api/bsod-ai/ask'] = { sse: [['delta', { text: 'bad.sys did it. ' }], { hold: gate }, ['done', { answer: 'bad.sys did it.', evidence: [], remaining: 6 }]] };
+  await typeAndSend(dom, container, 'Which driver is it?');
+  const first = requests.find(r => r.url === '/api/bsod-ai/ask');
+  await h.act(async () => {
+    const select = container.querySelector('select');
+    select.value = '1';
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  });
+  assert.equal(first.signal.aborted, true);
+  release();
+  await settle();
+  assert.equal(container.querySelectorAll('.ai-msg').length, 0, 'the first crash\'s answer does not land here');
+  script['/api/bsod-ai/ask'] = { json: { success: true, answer: 'Other.', evidence: [], remaining: 5 } };
+  await typeAndSend(dom, container, 'Which driver is it?');
+  const second = requests.filter(r => r.url === '/api/bsod-ai/ask').at(-1);
+  assert.deepEqual(second.body.history, []);
+  assert.equal(second.body.fileHash, 'b'.repeat(64));
+  await view.unmount();
+});
+
+test('a reopened chat does not claim a full allowance it cannot know (issue #431)', async () => {
+  const { dom, container, view } = await open({});
+  assert.match(container.textContent, /Up to 8 questions an hour/);
+  assert.doesNotMatch(container.textContent, /8 of 8/);
+  script['/api/bsod-ai/ask'] = { json: { success: true, answer: 'Yes.', evidence: [], remaining: 5 } };
+  await typeAndSend(dom, container, 'Which driver is it?');
+  assert.match(container.textContent, /5 of 8 questions left this hour/);
+  await view.unmount();
+});
+
+test('closing the chat mid-answer cancels the request', async () => {
+  const { dom, container, view } = await open({});
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  script['/api/bsod-ai/ask'] = { sse: [['delta', { text: 'bad.sys. ' }], { hold: gate }, ['done', { answer: 'bad.sys.', evidence: [] }]] };
+  await typeAndSend(dom, container, 'Which driver is it?');
+  await view.unmount();
+  assert.equal(requests.find(r => r.url === '/api/bsod-ai/ask').signal.aborted, true);
+  release();
 });

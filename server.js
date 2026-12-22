@@ -124,7 +124,7 @@ import {
   settleProviderTokenReservation
 } from './server/quotaStore.js';
 import { createQuotaLedger, createSharedCounterStoreFromEnv } from './server/sharedCounters.js';
-import { createOpenAIFreeBudget, openAIFreeUsage } from './server/openaiFreeTier.js';
+import { createOpenAIFreeBudget } from './server/openaiFreeTier.js';
 import { createAIDeadline, aiRequestDeadlineMs } from './server/aiDeadline.js';
 import { parsePositiveIntEnv, parseTrustProxyHops, readEnvSwitches, warnRetiredEnv } from './server/envConfig.js';
 import { createArchiveDumpExtractor, selectAnalyzableDump } from './server/archiveExtract.js';
@@ -848,10 +848,6 @@ const openAIFreeBudget = createOpenAIFreeBudget({
   shards: PROVIDER_QUOTA_SHARDS
 });
 
-function recordOpenAIFreeTokens(tokens) {
-  openAIFreeBudget.recordTokens(tokens);
-}
-
 // Latch the free route off until UTC midnight.
 function markOpenAIExhausted() {
   providerQuota.markExhausted('openai-free', 'day');
@@ -861,11 +857,12 @@ function markOpenAIExhausted() {
 // when billed-tier traffic was served, latch the route off: the org quota was
 // consumed elsewhere today.
 function recordOpenAIFreeAttempt(responseOrError) {
-  const usage = openAIFreeUsage(responseOrError);
-  if (usage.used > 0) recordOpenAIFreeTokens(usage.used);
+  const usage = openAIFreeBudget.recordAttempt(responseOrError);
   if (usage.billed) {
     markOpenAIExhausted();
     log.warn('ai.openai.free.billed', { serviceTier: usage.serviceTier });
+  } else if (!usage.free && usage.used > 0) {
+    log.warn('ai.openai.free.tier_missing', { used: usage.used });
   }
   return usage;
 }
@@ -1036,7 +1033,9 @@ async function generateFreeChat(request, {
     }
   }
 
-  const openAIReservation = deadline.canStart({ nonFinal: true })
+  // The chat's last leg, so it may use the final reserve: after a stalled
+  // Experiential call that reserve is all that is left.
+  const openAIReservation = deadline.canStart()
     ? await openAIFreeGate(estimate.inputTokens + estimate.outputTokens, BSOD_AI_CHAT_BUDGET_FRACTION)
     : null;
   if (openAIReservation) {
@@ -1050,8 +1049,7 @@ async function generateFreeChat(request, {
           signal: legSignal(signal),
           onDelta: stream
         }),
-        'OpenAI free request timed out',
-        { nonFinal: true }
+        'OpenAI free request timed out'
       );
       recordOpenAIFreeAttempt(response);
       return normalizeAIResponse(response, `openai:${OPENAI_FREE_MODEL}`);
@@ -1182,12 +1180,13 @@ async function generateAIContent(request, {
     try {
       const response = await deadline.runLeg(
         DEEPSEEK_TIMEOUT_MS,
-        signal => generateDeepSeekContent(request, {
+        (signal, remainingMs) => generateDeepSeekContent(request, {
           apiKey: process.env.DEEPSEEK_API_KEY,
           baseUrl: DEEPSEEK_API_BASE_URL,
           reasoningEffort: DEEPSEEK_REASONING_EFFORT,
           thinkingEnabled: DEEPSEEK_THINKING_ENABLED,
-          signal
+          signal,
+          remainingMs
         }),
         'DeepSeek request timed out'
       );
@@ -3451,7 +3450,7 @@ async function generateAIReportFromWinDBG(fileName, dumpType, fileSize, windbgAn
   const structuredFields = mapStructuredSignalToReport(options.structured);
   const enrichReport = (report) => {
     const merged = mergeReportWithWinDbgFields(report, structuredFields, parsedFields);
-    return normalizeAnalysisReport(merged) || merged;
+    return normalizeAnalysisReport(merged, { serverMerged: true }) || merged;
   };
   log.info('api_ai.windbg_fields', {
     failureBucketId: !!(parsedFields.failureBucketId || structuredFields.failureBucketId),
@@ -4104,6 +4103,13 @@ function getSpaStatus(pathname) {
   const normalized = normalizeRoutePath(pathname);
   return KNOWN_SPA_ROUTES.has(normalized) ? 200 : 404;
 }
+
+// An unknown /api path (or a known one with the wrong method) is a client error,
+// not a page: answer JSON instead of the app shell (issue #179).
+app.use('/api', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(404).json({ success: false, code: 'NOT_FOUND', error: 'No such API endpoint.' });
+});
 
 // Catch-all: serve React app for client-side routing
 app.use((req, res) => {

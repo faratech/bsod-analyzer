@@ -544,3 +544,100 @@ test('0x80000003 minidumps keep 0x124 for every documented WHEA error source (#3
     assert.equal(bugCheck?.code, 0x124, `source 0x${source.toString(16)}`);
   }
 });
+
+// MINIDUMP_THREAD is 48 bytes: ThreadId @0, ThreadContext { size, rva } @40.
+// x64 CONTEXT: Rsp @0x98, Rbp @0xA0, Rip @0xF8.
+function buildUserDump({ threads, crashed, modules = [] }) {
+  const buffer = new ArrayBuffer(0x6000);
+  const view = new DataView(buffer);
+  view.setUint32(0x00, 0x504d444d, true);
+  view.setUint32(0x04, 4289989932, true);
+  view.setUint32(0x08, 3, true);
+  view.setUint32(0x0c, 0x20, true);
+  [[3, 0x600], [6, 0x200], [4, 0x900]].forEach(([type, rva], i) => {
+    view.setUint32(0x20 + i * 12, type, true);
+    view.setUint32(0x24 + i * 12, 0x100, true);
+    view.setUint32(0x28 + i * 12, rva, true);
+  });
+  view.setUint32(0x200, crashed, true);
+  view.setUint32(0x208, 0xc0000005, true);
+  view.setUint32(0x600, threads.length, true);
+  threads.forEach(({ id, rip }, i) => {
+    const at = 0x604 + i * 48;
+    const context = 0x2000 + i * 0x500;
+    view.setUint32(at, id, true);
+    view.setUint32(at + 40, 0x4D0, true);
+    view.setUint32(at + 44, context, true);
+    view.setBigUint64(context + 0xF8, rip, true);
+  });
+  view.setUint32(0x900, modules.length, true);
+  modules.forEach((name, i) => {
+    const at = 0x904 + i * 108;
+    const text = 0x1000 + i * 0x100;
+    view.setBigUint64(at, 0x7ff600000000n + BigInt(i) * 0x100000n, true);
+    view.setUint32(at + 8, 0x1000, true);
+    view.setUint32(at + 20, text, true);
+    view.setUint32(text, name.length * 2, true);
+    [...name].forEach((ch, n) => view.setUint16(text + 4 + n * 2, ch.charCodeAt(0), true));
+  });
+  return buffer;
+}
+
+test('registers come from the thread that raised the exception, not the first one listed', async () => {
+  const { getStructuredDumpInfo } = await loadDumpParser();
+  const threads = [{ id: 11, rip: 0x7ff611111111n }, { id: 22, rip: 0x7ff622222222n }];
+  assert.equal(getStructuredDumpInfo(buildUserDump({ threads, crashed: 22 }), '').threadContext.rip, 0x7ff622222222n);
+  assert.equal(getStructuredDumpInfo(buildUserDump({ threads, crashed: 99 }), '').threadContext.threadId, 11, 'falls back to the first');
+});
+
+test('module names that are not file names are dropped from a minidump (issue #192)', async () => {
+  const { getStructuredDumpInfo } = await loadDumpParser();
+  const info = getStructuredDumpInfo(buildUserDump({ threads: [], crashed: 1, modules: ['good.dll', 'evil.sys\nINJECTED'] }), '');
+  assert.deepEqual(info.moduleList.map(m => m.name), ['good.dll']);
+});
+
+test('a kernel dump header gives its registers whatever the context flags', async () => {
+  const { extractThreadContext } = await loadDumpParser();
+  const buffer = new ArrayBuffer(0x3000);
+  const view = new DataView(buffer);
+  new Uint8Array(buffer).set(new TextEncoder().encode('PAGEDU64'));
+  view.setBigUint64(0x10, 0x1ad000n, true);
+  view.setUint32(0x30, 0x8664, true);
+  view.setUint32(0x348 + 0x30, 0x10005f, true); // CONTEXT_ALL | XSTATE, common on current Windows
+  view.setBigUint64(0x348 + 0xF8, 0xfffff80312345678n, true);
+  view.setBigUint64(0x348 + 0x98, 0xffff8a0c5c2f6f48n, true);
+  const context = extractThreadContext(buffer);
+  assert.equal(context?.rip, 0xfffff80312345678n);
+  assert.equal(context.rsp, 0xffff8a0c5c2f6f48n);
+  assert.equal(context.cr3, 0x1ad000n);
+});
+
+test('dumps cut anywhere in their first bytes never throw (issue #195)', async () => {
+  const parser = await loadDumpParser();
+  const { parseDumpFile } = await loadTsModule('utils/kernelDumpModuleParser.ts');
+  for (const [name, whole] of [
+    ['MDMP', buildMinidump({ exceptionCode: 0x80000003, exceptionInformation: [0x1a, 2, 1, 0x1000, 0] })],
+    ['PAGEDU64', buildPagedu64({ code: 0xD1, size: 0x2100 })],
+    ['PAGEDUMP', buildPagedump32({ code: 0x50, params: [1, 0, 0, 0] })],
+  ]) {
+    const sizes = [...Array(80).keys(), 0xFFF, 0x1000, 0x1FFF, 0x2000, 0x203F, 0x2040].filter(n => n <= whole.byteLength);
+    for (const size of sizes) {
+      const buffer = whole.slice(0, size);
+      for (const read of ['extractDumpHeader', 'extractExceptionInfo', 'extractBugCheckInfo', 'extractThreadContext']) {
+        assert.doesNotThrow(() => parser[read](buffer), `${name} ${size} bytes: ${read}`);
+      }
+      assert.doesNotThrow(() => parser.extractModuleList(buffer, ''), `${name} ${size} bytes: extractModuleList`);
+      assert.doesNotThrow(() => parser.getStructuredDumpInfo(buffer, ''), `${name} ${size} bytes: getStructuredDumpInfo`);
+      assert.doesNotThrow(() => parseDumpFile(buffer), `${name} ${size} bytes: parseDumpFile`);
+    }
+  }
+});
+
+test('a kernel dump header with code 0 records no bug check, and a live dump code is kept (issue #197)', async () => {
+  const { parseDumpFile } = await loadTsModule('utils/kernelDumpModuleParser.ts');
+  const none = parseDumpFile(buildPagedu64({ code: 0, size: 0x4000 }));
+  assert.ok(none, 'the rest of the dump still parses');
+  assert.equal(none.bugCheck, null);
+  const live = parseDumpFile(buildPagedu64({ code: 0x141, params: [1, 2, 3, 4], size: 0x4000 }));
+  assert.deepEqual(live.bugCheck, { code: 0x141, name: 'VIDEO_ENGINE_TIMEOUT_DETECTED', parameters: [1n, 2n, 3n, 4n] });
+});

@@ -69,6 +69,17 @@ test('a leg that finishes in time resolves with its value', async () => {
   assert.equal(await deadline.runLeg(1_000, async () => 'ok', 'x timed out'), 'ok');
 });
 
+test('runLeg tells the operation what is left of its own leg (issue #207)', async () => {
+  let clock = 0;
+  const deadline = createAIDeadline({ budgetMs: 90_000, now: () => clock });
+  const seen = await deadline.runLeg(120_000, async (_signal, remainingMs) => {
+    const before = remainingMs();
+    clock += 20_000;
+    return [before, remainingMs()];
+  }, 'x timed out', { nonFinal: true });
+  assert.deepEqual(seen, [60_000, 40_000]);
+});
+
 test('runLeg refuses to start a leg once too little of the budget remains', async () => {
   let clock = 0;
   const deadline = createAIDeadline({ budgetMs: 10_000, minLegMs: 5_000, now: () => clock });
@@ -106,4 +117,21 @@ test('a non-final leg that never answers still leaves the final leg time to run'
   assert.equal(deadline.canStart({ nonFinal: true }), false);
   assert.equal(deadline.canStart(), true, 'the final leg was starved');
   assert.equal(await deadline.runLeg(10_000, async () => 'report', 'DeepSeek request timed out'), 'report');
+});
+
+// The chat's budget is 30 s with 10 s kept for the last leg. Its OpenAI leg is
+// that last leg; marked non-final it could never start after a stalled first leg.
+test('the chat\'s fallback leg may use the final reserve', async () => {
+  let clock = 0;
+  const deadline = createAIDeadline({ budgetMs: 30_000, now: () => clock });
+  clock = deadline.legTimeoutMs(120_000, { nonFinal: true });
+  assert.equal(clock, 20_000);
+  assert.equal(deadline.canStart({ nonFinal: true }), false);
+  assert.equal(deadline.canStart(), true);
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../server.js', import.meta.url), 'utf8');
+  const chat = source.slice(source.indexOf('async function generateFreeChat('), source.indexOf('No free AI capacity for BSOD AI chat'));
+  const openAILeg = chat.slice(chat.indexOf('const openAIReservation'));
+  assert.ok(openAILeg.length > 200);
+  assert.doesNotMatch(openAILeg, /nonFinal/);
 });

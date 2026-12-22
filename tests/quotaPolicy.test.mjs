@@ -193,3 +193,15 @@ test('provider settlement releases only provider-reported unused tokens', () => 
     { actualInput: 500, actualOutput: 100, inputDelta: 0, outputDelta: 0, usageEstimated: true }
   );
 });
+
+test('a positive provider limit smaller than the shard count keeps a share of 1; 0 stays off (issue #201)', () => {
+  const quota = createProviderQuotaStore({ shards: 100 });
+  const now = Date.UTC(2026, 8, 26, 10, 30);
+  const limits = { dailyInputLimit: 1000, dailyOutputLimit: 1000, hourlyInputLimit: 50, hourlyOutputLimit: 50 };
+  const args = { ...limits, inputCost: 1, outputCost: 1, now };
+  assert.equal(quota.reserve('p', args).allowed, true);
+  assert.equal(quota.reserve('p', args).reason, 'hourly', 'the share is 1, not unlimited');
+  for (const off of [0, undefined, -5]) {
+    assert.equal(quota.reserve('q', { ...args, hourlyInputLimit: off }).reason, 'invalid', String(off));
+  }
+});

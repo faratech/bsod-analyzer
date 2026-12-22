@@ -641,3 +641,8 @@ test('server ai_signal is merged over the local extraction so client-only keys s
   const pkg = extractWinDbgAnalysisPackage({ result });
   assert.match(pkg.analysisSignalText, /notableModules/);
 });
+
+test('the WinDBG signal keeps a process name with spaces', () => {
+  const signal = extractRelevantWinDbgSignal({ result: { stdout: '', sections: { STEP_04_analyze_v: 'BUGCHECK_CODE:  a\nPROCESS_NAME:  Rainbow Six.exe\nMODULE_NAME: nt' } } });
+  assert.equal(signal.crash.processName, 'Rainbow Six.exe');
+});

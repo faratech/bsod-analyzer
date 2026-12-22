@@ -15,7 +15,7 @@ CREATE OR REPLACE FUNCTION `project-bigfoot.bsod_corpus.norm_manufacturer`(m STR
     WHEN m IS NULL OR REGEXP_CONTAINS(LOWER(TRIM(m)), r'^not |not (identified|specified|determined|established|stated|provided|confirmed)|unknown|unidentified|undetermined|unclear|^n/?a$|^none|^unspecified') THEN 'Unknown'
     WHEN REGEXP_CONTAINS(LOWER(m), r'nvidia') THEN 'NVIDIA'
     WHEN REGEXP_CONTAINS(LOWER(m), r'\bamd\b|advanced micro|\bati\b') THEN 'AMD'
-    WHEN REGEXP_CONTAINS(LOWER(m), r'intel') THEN 'Intel'
+    WHEN REGEXP_CONTAINS(LOWER(m), r'\bintel\b') THEN 'Intel'
     WHEN REGEXP_CONTAINS(LOWER(m), r'microsoft') THEN 'Microsoft'
     WHEN REGEXP_CONTAINS(LOWER(m), r'realtek') THEN 'Realtek'
     WHEN REGEXP_CONTAINS(LOWER(m), r'qualcomm|killer|rivet') THEN 'Qualcomm / Killer'
@@ -26,12 +26,12 @@ CREATE OR REPLACE FUNCTION `project-bigfoot.bsod_corpus.norm_manufacturer`(m STR
     WHEN REGEXP_CONTAINS(LOWER(m), r'logitech') THEN 'Logitech'
     WHEN REGEXP_CONTAINS(LOWER(m), r'corsair') THEN 'Corsair'
     WHEN REGEXP_CONTAINS(LOWER(m), r'razer') THEN 'Razer'
-    WHEN REGEXP_CONTAINS(LOWER(m), r'asus|asustek') THEN 'ASUS'
-    WHEN REGEXP_CONTAINS(LOWER(m), r'msi|micro-star') THEN 'MSI'
+    WHEN REGEXP_CONTAINS(LOWER(m), r'\basus') THEN 'ASUS'
+    WHEN REGEXP_CONTAINS(LOWER(m), r'\bmsi\b|micro-star') THEN 'MSI'
     WHEN REGEXP_CONTAINS(LOWER(m), r'gigabyte') THEN 'Gigabyte'
-    WHEN REGEXP_CONTAINS(LOWER(m), r'riot|vanguard') THEN 'Riot (Vanguard)'
+    WHEN REGEXP_CONTAINS(LOWER(m), r'\briot\b|vanguard') THEN 'Riot (Vanguard)'
     WHEN REGEXP_CONTAINS(LOWER(m), r'battleye') THEN 'BattlEye'
-    WHEN REGEXP_CONTAINS(LOWER(m), r'easy ?anti|epic') THEN 'Epic (EasyAntiCheat)'
+    WHEN REGEXP_CONTAINS(LOWER(m), r'easy ?anti|\bepic\b') THEN 'Epic (EasyAntiCheat)'
     -- Free text from AI reports never passes through: it reached /stats and,
     -- via crash_priors, other users' prompts (issue #148). Keep this list in
     -- sync with KNOWN_MANUFACTURERS in server/crashPriors.js.

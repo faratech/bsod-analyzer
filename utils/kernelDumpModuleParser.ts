@@ -46,7 +46,7 @@ export interface ExceptionData {
 export interface KernelDumpResult {
   format: string;
   architecture: string;
-  bugCheck: BugCheckData;
+  bugCheck: BugCheckData | null; // null: the header records no bug check (code 0)
   exception: ExceptionData;
   modules: ParsedModule[];
   culpritModule: string | null;
@@ -166,7 +166,7 @@ function parseKernelDump64(buffer: ArrayBuffer): KernelDumpResult | null {
   const modules: ParsedModule[] = [];
   let offset = modulesRva;
 
-  while (offset + MODULE64_SIZE < view.byteLength) {
+  while (offset + MODULE64_SIZE <= view.byteLength) {
     const nameRva = view.getUint32(offset + MODULE64_PATH_OFFSET, true);
 
     // Check for end of module list
@@ -203,7 +203,7 @@ function parseKernelDump64(buffer: ArrayBuffer): KernelDumpResult | null {
   return {
     format: "PAGEDU64",
     architecture: machineTypeLabel(view.getUint32(0x30, true)), // MachineImageType
-    bugCheck: {
+    bugCheck: bugCheckCode === 0 ? null : {
       code: bugCheckCode,
       name: bugCheckName(bugCheckCode),
       parameters: bugCheckParams,

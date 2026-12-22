@@ -254,7 +254,7 @@ function parseWinDbgOutput(output) {
   setString(result, 'faultAddress', faultAddress?.[1]);
 
   const systemInfo = {};
-  setString(systemInfo, 'processName', output.match(/PROCESS_NAME:\s*(\S+)/i)?.[1]);
+  setString(systemInfo, 'processName', output.match(/PROCESS_NAME:[ \t]*(\S[^\r\n]*)/i)?.[1].trim());
   setString(systemInfo, 'windowsVersion', extractWinDbgWindowsVersion(output));
   const kernelImageVersion = extractKernelImageVersion(output);
   if (kernelImageVersion) {

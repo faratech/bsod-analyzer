@@ -9,7 +9,8 @@ import {
   normalizeModuleKey,
   normalizeDumpType,
   utcDay,
-  buildSnapshot
+  buildSnapshot,
+  mergeStatsRaw
 } from '../server/stats.js';
 import { describeBugcheck } from '../server/bugcheckKnowledge.js';
 
@@ -211,4 +212,20 @@ test('describeBugcheck never echoes attacker labels into public descriptions (is
   assert.ok(!/IGNORE/i.test(description));
   // Known codes keep their curated meaning.
   assert.match(describeBugcheck('0x1A', 'MEMORY_MANAGEMENT'), /memory management/i);
+});
+
+test('ISO timestamps without milliseconds or with an offset are accepted and normalized (issue #222)', () => {
+  const merge = (a, b) => mergeStatsRaw({ trackingSince: a }, { trackingSince: b }).trackingSince;
+  assert.equal(merge('2026-06-19T00:00:00Z', '2026-09-26T03:00:00.000Z'), '2026-06-19T00:00:00.000Z');
+  // As text the first sorts earlier; as an instant the second is.
+  assert.equal(merge('2026-06-19T01:00:00+00:00', '2026-06-19T02:00:00+02:00'), '2026-06-19T00:00:00.000Z');
+  assert.equal(merge('2026-06-19', '2026-06-19T00:00:00'), null, 'no time or no zone is not an instant');
+
+  const now = Date.UTC(2026, 8, 28, 6);
+  const snapshot = buildSnapshot({
+    asOf: '2026-09-27T23:40:01Z', trackingSince: '2026-06-19T00:00:00+00:00', daily: [['20260927', 5]]
+  }, { now });
+  assert.equal(snapshot.generatedAt, '2026-09-27T23:40:01.000Z');
+  assert.equal(snapshot.trackingSince, '2026-06-19T00:00:00.000Z');
+  assert.equal(snapshot.gauges.today, 5);
 });

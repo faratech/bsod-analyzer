@@ -200,6 +200,38 @@ test('selectAnalyzableDump picks the first dump that passes strict validation (#
   assert.equal(selection.skipped[0].code, 'UNSUPPORTED_DUMP_TYPE');
 });
 
+// Issue #204: realpath() of a hard link stays inside the extract dir although
+// its content is another file's.
+test('a hard-linked entry is never returned as a dump (issue #204)', async () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'bsod-outside-'));
+  try {
+    const secret = path.join(outside, 'secret.dmp');
+    fs.writeFileSync(secret, makeDump());
+    const run = async (_bin, args) => {
+      if (args[0] !== 'x') return { stdout: 'Path = evil.dmp\nSize = 65536\n' };
+      const out = args.find(arg => arg.startsWith('-o')).slice(2);
+      fs.linkSync(secret, path.join(out, 'evil.dmp'));
+      fs.mkdirSync(path.join(out, 'dir', 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(out, 'dir', 'good.dmp'), makeDump());
+      return { stdout: '' };
+    };
+    const dumps = await makeExtractor({ run }).extractDumps(Buffer.alloc(65536), 'u.7z', '7z');
+    assert.deepEqual(dumps.map(d => d.sourcePath), ['dir/good.dmp']);
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('a rar listing with a hard link is rejected before extraction (issue #204)', async () => {
+  const commands = [];
+  const run = async (_bin, args) => {
+    commands.push(args[0]);
+    return { stdout: args[0] === 'tf' ? 'evil.dmp' : 'hrw-r--r--  0 0 0 0 Jan 1 00:00 evil.dmp link to other.dmp' };
+  };
+  await assert.rejects(makeExtractor({ run }).extractDumps(Buffer.alloc(1024), 'u.rar', 'rar'), /hard links/);
+  assert.ok(!commands.includes('xf'));
+});
+
 test('selectAnalyzableDump returns the first dump\'s rejection when none passes (#275)', () => {
   const selection = selectAnalyzableDump([
     { fileName: 'one32.dmp', buffer: make32BitPageDump() },
@@ -228,3 +260,38 @@ for (const archiveType of ['zip', '7z']) {
     }
   });
 }
+
+test('folders do not use up the file limit, but are bounded', { skip: !sevenZipAvailable() }, async () => {
+  const zipWith = async (folders, files) => {
+    const zip = new JSZip();
+    for (let i = 0; i < folders; i += 1) zip.folder(`folder${i}`);
+    for (let i = 0; i < files; i += 1) zip.file(`folder${i}/d.dmp`, makeDump());
+    return zip.generateAsync({ type: 'nodebuffer' });
+  };
+  const dumps = await makeExtractor({ maxFileCount: 3 }).extractDumps(await zipWith(5, 3), 'a.zip', 'zip');
+  assert.equal(dumps.length, 3);
+  await assert.rejects(async () => makeExtractor({ maxFileCount: 3 }).extractDumps(await zipWith(5, 4), 'a.zip', 'zip'), /too many files/);
+  await assert.rejects(async () => makeExtractor({ maxFileCount: 3 }).extractDumps(await zipWith(31, 1), 'a.zip', 'zip'), /too many folders/);
+});
+
+test('a 7z archive with folders is counted the same way', { skip: !sevenZipAvailable() }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bsod-7z-folders-'));
+  try {
+    for (const name of ['a', 'b', 'c']) {
+      fs.mkdirSync(path.join(dir, name));
+      fs.writeFileSync(path.join(dir, name, 'd.dmp'), makeDump());
+    }
+    execFileSync('7z', ['a', 'x.7z', 'a', 'b', 'c'], { cwd: dir, stdio: 'ignore' });
+    const dumps = await makeExtractor({ maxFileCount: 3 }).extractDumps(fs.readFileSync(path.join(dir, 'x.7z')), 'x.7z', '7z');
+    assert.equal(dumps.length, 3);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('rar folders do not use up the file limit', async () => {
+  const run = async (_bin, args) => {
+    if (args[0] === 'tvf') return { stdout: ['drwxr-xr-x  0 0 0 0 Jan 1 00:00 a/', 'drwxr-xr-x  0 0 0 0 Jan 1 00:00 b/', '-rw-r--r--  0 0 0 4096 Jan 1 00:00 a/x.dmp'].join('\n') };
+    if (args[0] === 'tf') return { stdout: 'a/\nb/\na/x.dmp' };
+    return { stdout: '' };
+  };
+  assert.deepEqual(await makeExtractor({ run, maxFileCount: 1 }).extractDumps(Buffer.alloc(1024), 'u.rar', 'rar'), []);
+});

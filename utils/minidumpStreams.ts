@@ -89,7 +89,6 @@ export interface MinidumpThread {
     priority: number;
     teb: bigint;
     stackStart: bigint;
-    stackEnd: bigint;
     instructionPointer: bigint;
     stackPointer: bigint;
     framePointer: bigint;
@@ -102,6 +101,7 @@ const MAX_MODULES = 4096;
 const MAX_MODULE_PATH_BYTES = 4096;
 
 export interface MinidumpException {
+    threadId: number; // the thread that raised it
     exceptionCode: number;
     exceptionFlags: number;
     exceptionRecord: bigint;
@@ -122,9 +122,8 @@ export class MinidumpParser {
     }
     
     private parseStreams(): void {
-        // Check signature
-        const signature = this.view.getUint32(0, true);
-        if (signature !== 0x504D444D) { // 'MDMP'
+        // MINIDUMP_HEADER is 32 bytes and starts with 'MDMP'
+        if (this.buffer.byteLength < 32 || this.view.getUint32(0, true) !== 0x504D444D) {
             throw new Error('Not a valid minidump file');
         }
         
@@ -143,10 +142,23 @@ export class MinidumpParser {
             this.streams.set(streamType, { streamType, dataSize, rva });
         }
     }
+
+    // A stream whose first minSize bytes lie inside both its declared size and the file.
+    private getStream(type: MinidumpStreamType, minSize: number): MinidumpStream | null {
+        const stream = this.streams.get(type);
+        if (!stream || stream.dataSize < minSize || stream.rva + minSize > this.buffer.byteLength) return null;
+        return stream;
+    }
+
+    // How many of the declared list entries lie inside both the stream and the file.
+    private entriesInStream(stream: MinidumpStream, declared: number, headerSize: number, entrySize: number): number {
+        const available = Math.min(stream.dataSize, this.buffer.byteLength - stream.rva) - headerSize;
+        return Math.min(declared, Math.floor(available / entrySize));
+    }
     
     public getSystemInfo(): MinidumpSystemInfo | null {
-        const stream = this.streams.get(MinidumpStreamType.SystemInfoStream);
-        if (!stream || stream.rva + 56 > this.buffer.byteLength) return null;
+        const stream = this.getStream(MinidumpStreamType.SystemInfoStream, 56);
+        if (!stream) return null;
         
         const offset = stream.rva;
         return {
@@ -171,11 +183,11 @@ export class MinidumpParser {
     }
     
     public getModules(): MinidumpModule[] {
-        const stream = this.streams.get(MinidumpStreamType.ModuleListStream);
-        if (!stream || stream.rva + 4 > this.buffer.byteLength) return [];
+        const stream = this.getStream(MinidumpStreamType.ModuleListStream, 4);
+        if (!stream) return [];
         
         const modules: MinidumpModule[] = [];
-        const numberOfModules = this.view.getUint32(stream.rva, true);
+        const numberOfModules = this.entriesInStream(stream, this.view.getUint32(stream.rva, true), 4, 108);
         let offset = stream.rva + 4;
         
         for (let i = 0; i < Math.min(numberOfModules, MAX_MODULES) && offset + 108 <= this.buffer.byteLength; i++) {
@@ -223,14 +235,14 @@ export class MinidumpParser {
     }
     
     public getThreads(): MinidumpThread[] {
-        const stream = this.streams.get(MinidumpStreamType.ThreadListStream);
-        if (!stream || stream.rva + 4 > this.buffer.byteLength) return [];
+        const stream = this.getStream(MinidumpStreamType.ThreadListStream, 4);
+        if (!stream) return [];
         
         const threads: MinidumpThread[] = [];
-        const numberOfThreads = this.view.getUint32(stream.rva, true);
+        const numberOfThreads = this.entriesInStream(stream, this.view.getUint32(stream.rva, true), 4, 48);
         let offset = stream.rva + 4;
         
-        for (let i = 0; i < numberOfThreads && offset + 48 <= this.buffer.byteLength; i++) {
+        for (let i = 0; i < numberOfThreads; i++) {
             const thread: MinidumpThread = {
                 threadId: this.view.getUint32(offset, true),
                 suspendCount: this.view.getUint32(offset + 4, true),
@@ -238,7 +250,6 @@ export class MinidumpParser {
                 priority: this.view.getUint32(offset + 12, true),
                 teb: this.view.getBigUint64(offset + 16, true),
                 stackStart: this.view.getBigUint64(offset + 24, true),
-                stackEnd: this.view.getBigUint64(offset + 32, true),
                 instructionPointer: 0n,
                 stackPointer: 0n,
                 framePointer: 0n,
@@ -263,13 +274,14 @@ export class MinidumpParser {
     }
     
     public getException(): MinidumpException | null {
-        const stream = this.streams.get(MinidumpStreamType.ExceptionStream);
-        if (!stream || stream.rva + 168 > this.buffer.byteLength) return null;
+        const stream = this.getStream(MinidumpStreamType.ExceptionStream, 168);
+        if (!stream) return null;
         
-        // Skip ThreadId and alignment
+        // ThreadId and alignment come first, then the exception record
         const exceptionOffset = stream.rva + 8;
         
         const exception: MinidumpException = {
+            threadId: this.view.getUint32(stream.rva, true),
             exceptionCode: this.view.getUint32(exceptionOffset, true),
             exceptionFlags: this.view.getUint32(exceptionOffset + 4, true),
             exceptionRecord: this.view.getBigUint64(exceptionOffset + 8, true),
@@ -345,18 +357,16 @@ export class MinidumpParser {
         if (!thread) return null;
         
         // Get memory list to find stack memory
-        const memListStream = this.streams.get(MinidumpStreamType.MemoryListStream);
-        const mem64ListStream = this.streams.get(MinidumpStreamType.Memory64ListStream);
+        const memListStream = this.getStream(MinidumpStreamType.MemoryListStream, 4);
+        const mem64ListStream = this.getStream(MinidumpStreamType.Memory64ListStream, 16);
         
         // Try Memory64ListStream first (more common in modern dumps)
-        if (mem64ListStream && mem64ListStream.rva + 16 <= this.buffer.byteLength) {
-            const numberOfMemoryRanges = this.view.getBigUint64(mem64ListStream.rva, true);
+        if (mem64ListStream) {
+            const numberOfMemoryRanges = this.entriesInStream(mem64ListStream, Number(this.view.getBigUint64(mem64ListStream.rva, true)), 16, 16);
             let baseRva = this.view.getBigUint64(mem64ListStream.rva + 8, true);
             let descriptorOffset = mem64ListStream.rva + 16;
             
-            for (let i = 0n; i < numberOfMemoryRanges; i++) {
-                if (descriptorOffset + 16 > this.buffer.byteLength) break;
-                
+            for (let i = 0; i < numberOfMemoryRanges; i++) {
                 const startAddress = this.view.getBigUint64(descriptorOffset, true);
                 const dataSize = this.view.getBigUint64(descriptorOffset + 8, true);
                 
@@ -377,13 +387,11 @@ export class MinidumpParser {
         }
         
         // Try MemoryListStream as fallback
-        if (memListStream && memListStream.rva + 4 <= this.buffer.byteLength) {
-            const numberOfMemoryRanges = this.view.getUint32(memListStream.rva, true);
+        if (memListStream) {
+            const numberOfMemoryRanges = this.entriesInStream(memListStream, this.view.getUint32(memListStream.rva, true), 4, 16);
             let offset = memListStream.rva + 4;
             
             for (let i = 0; i < numberOfMemoryRanges; i++) {
-                if (offset + 16 > this.buffer.byteLength) break;
-                
                 const startAddress = this.view.getBigUint64(offset, true);
                 const memorySize = this.view.getUint32(offset + 8, true);
                 const rva = this.view.getUint32(offset + 12, true);

@@ -325,6 +325,13 @@ test('computeInlineScriptSources is not fooled by a script tag inside an HTML co
   assert.deepEqual(computeInlineScriptSources(html, { sha256 }), [`'sha256-${sha256('real()')}'`]);
 });
 
+test('connect-src allows GA4 regional collection hosts', () => {
+  for (const header of [CSP_HEADER, CSP_EMBED_HEADER]) {
+    const connect = header.split('; ').find(directive => directive.startsWith('connect-src '));
+    assert.ok(connect.split(' ').includes('https://*.google-analytics.com'));
+  }
+});
+
 test('index.html: every inline script is hashed and nothing needs an inline event handler', async () => {
   const { JSDOM } = await import('jsdom');
   const { createHash } = await import('node:crypto');

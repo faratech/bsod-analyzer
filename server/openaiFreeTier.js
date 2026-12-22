@@ -12,10 +12,18 @@ export function openAIFreeUsage(responseOrError) {
     used: Number.isFinite(total) && total > 0 ? Math.floor(total) : 0,
     serviceTier: tier,
     free,
-    // An absent tier is not evidence either way here (see #211).
+    // An absent tier is not evidence either way: recordAttempt bounds it (#211).
     billed: tier !== null && !free
   };
 }
+
+// Tokens served without a service_tier that are tolerated since the last
+// response that confirmed the free tier (issue #211): roughly ten analyses, so a
+// response or two missing the field never closes the route, while traffic that
+// may be billed stops being sent soon.
+const UNVERIFIED_TOKEN_ALLOWANCE = 250_000;
+// Counted for a response that reports neither tier nor usage: about one analysis.
+const UNMETERED_RESPONSE_TOKENS = 25_000;
 
 function utcDayKey(date) {
   return date.toISOString().slice(0, 10);
@@ -38,6 +46,10 @@ export function createOpenAIFreeBudget({
   const threshold = dailyCap - safetyBuffer;
   const shardCount = Number.isFinite(shards) && shards >= 1 ? shards : 1;
   const tally = { day: '', used: 0 };
+  // Tokens of responses without a tier. Kept apart from the tally because the org
+  // total counts free-tier tokens only: if these were billed, a refresh would
+  // make them vanish from the projection.
+  const unverified = { day: '', used: 0, sinceConfirmed: 0 };
   let org = null; // { day, used, localAtRefresh }
   let inFlight = 0;
   const open = new Set();
@@ -57,6 +69,28 @@ export function createOpenAIFreeBudget({
     tally.used += n;
   }
 
+  function unverifiedToday() {
+    const day = utcDayKey(now());
+    if (unverified.day !== day) Object.assign(unverified, { day, used: 0, sinceConfirmed: 0 });
+    return unverified;
+  }
+
+  // Tally one attempt (returned response or thrown error).
+  function recordAttempt(responseOrError) {
+    const usage = openAIFreeUsage(responseOrError);
+    if (usage.serviceTier === null) {
+      const served = typeof responseOrError?.text === 'string';
+      const used = usage.used || (served ? UNMETERED_RESPONSE_TOKENS : 0);
+      const today = unverifiedToday();
+      today.used += used;
+      today.sinceConfirmed += used;
+      return { ...usage, used };
+    }
+    recordTokens(usage.used);
+    if (usage.free) unverifiedToday().sinceConfirmed = 0;
+    return usage;
+  }
+
   // Record a Usage API read; null (unavailable) clears it.
   function setOrgUsage(used, localAtRefresh = localUsed()) {
     const n = Number(used);
@@ -72,11 +106,12 @@ export function createOpenAIFreeBudget({
   function projected(estimatedTokens = 0) {
     const estimate = Math.max(0, Number(estimatedTokens) || 0);
     const local = localUsed();
+    const pending = unverifiedToday().used + inFlight + estimate;
     const current = currentOrg();
     if (current) {
-      return current.used + Math.max(0, local - current.localAtRefresh) + inFlight + estimate;
+      return current.used + Math.max(0, local - current.localAtRefresh) + pending;
     }
-    return local + inFlight + estimate;
+    return local + pending;
   }
 
   function limit() {
@@ -84,12 +119,14 @@ export function createOpenAIFreeBudget({
   }
 
   // Admit a request and hold its estimate until release(); null when the
-  // projection would cross the threshold. A lower-priority caller passes a
+  // projection would cross the threshold, or too much was served without a
+  // service_tier since the free tier was last confirmed. A lower-priority caller passes a
   // `fraction` < 1: it is admitted only while total usage, everyone's included,
   // is under that share of the threshold, so it yields to the analyses.
   function tryReserve(estimatedTokens, { fraction = 1 } = {}) {
     const tokens = Math.max(0, Number(estimatedTokens) || 0);
     const share = Number.isFinite(fraction) && fraction > 0 && fraction < 1 ? fraction : 1;
+    if (unverifiedToday().sinceConfirmed >= UNVERIFIED_TOKEN_ALLOWANCE) return null;
     if (projected(tokens) > limit() * share) return null;
     const reservation = { tokens };
     inFlight += tokens;
@@ -102,5 +139,5 @@ export function createOpenAIFreeBudget({
     inFlight = Math.max(0, inFlight - reservation.tokens);
   }
 
-  return { localUsed, recordTokens, setOrgUsage, projected, tryReserve, release };
+  return { localUsed, recordTokens, recordAttempt, setOrgUsage, projected, tryReserve, release };
 }

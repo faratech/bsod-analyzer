@@ -212,7 +212,8 @@ export function mergeStatsRaw(baseline, live) {
   };
   const addPairs = (a = [], b = []) => Object.entries(addMaps(Object.fromEntries(a || []), Object.fromEntries(b || [])));
   const earliest = [baseline.trackingSince, live.trackingSince]
-    .filter(value => isValidIso(value))
+    .map(toIso)
+    .filter(Boolean)
     .sort()[0] || null;
   return {
     total: (Number(baseline.total) || 0) + (Number(live.total) || 0),
@@ -246,7 +247,7 @@ export function buildSnapshot(raw = {}, { now = Date.now(), windowDays = 90 } = 
   // computed on, not the server's: after UTC midnight the file still describes
   // yesterday until the next run, and reading its daily buckets for the new day
   // showed 0 unique dumps beside yesterday's run count.
-  const asOfMs = isValidIso(raw.asOf) ? Date.parse(raw.asOf) : NaN;
+  const asOfMs = Date.parse(toIso(raw.asOf));
   const dataNow = Number.isFinite(asOfMs) && asOfMs <= now ? asOfMs : now;
   const numMap = (obj) => {
     const out = {};
@@ -287,7 +288,7 @@ export function buildSnapshot(raw = {}, { now = Date.now(), windowDays = 90 } = 
     schema: STATS_SNAPSHOT_SCHEMA,
     generatedAt: new Date(dataNow).toISOString(),
     // ISO timestamp of the first counted analysis (null until one exists).
-    trackingSince: isValidIso(raw.trackingSince) ? raw.trackingSince : null,
+    trackingSince: toIso(raw.trackingSince),
     windowDays,
     totals: { analyses: Math.max(0, Math.floor(Number(raw.total) || 0)) },
     gauges: {
@@ -311,10 +312,15 @@ function topEntries(entries) {
   return [...entries].sort((a, b) => b[1] - a[1]).slice(0, TOP_LIST_SIZE);
 }
 
-function isValidIso(value) {
-  return typeof value === 'string' && value.length === 24
-    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(value)
-    && !Number.isNaN(Date.parse(value));
+// An ISO-8601 timestamp in the one form that sorts as text
+// (YYYY-MM-DDTHH:mm:ss.sssZ), or null. The zone is required: without one the
+// time would be read in the server's own zone (issue #222).
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function toIso(value) {
+  if (typeof value !== 'string' || !ISO_TIMESTAMP_RE.test(value)) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
 }
 
 function rankedFromPairs(pairs) {

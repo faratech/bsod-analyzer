@@ -106,7 +106,12 @@ export function createProviderQuotaStore({ shards = 1 } = {}) {
   const usage = new Map(); // key -> { input, output, expiresAt }
   const exhaustedUntil = new Map(); // `${provider}:${scope}` -> epoch ms
 
-  const share = limit => Math.floor(Math.max(0, Number(limit) || 0) / shardCount);
+  // Only a limit configured as 0 disables a provider; a small positive one must
+  // not floor to 0 when it is split (issue #201).
+  const share = limit => {
+    const total = Math.max(0, Number(limit) || 0);
+    return total > 0 ? Math.max(1, Math.floor(total / shardCount)) : 0;
+  };
 
   function bucket(key, expiresAt) {
     let entry = usage.get(key);

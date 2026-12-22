@@ -28,7 +28,7 @@ const STUBS = {
       return {
         processFiles: async (files, currentCount, track) => { s.processCalls.push(currentCount); return s.nextFiles.splice(0); },
         addFilesToState: (newFiles, prev) => [...prev, ...newFiles],
-        error: null,
+        error: s.fileError ?? null,
       };
     }`,
   '../utils/sessionManager': `
@@ -110,6 +110,7 @@ function resetStubs() {
     ...globalThis.__analyzerStubs,
     uploader: null,
     processCalls: [],
+    fileError: null,
     nextFiles: [],
     initializeSession: async () => true,
     analyzeDumpFiles: async () => {},
@@ -330,4 +331,73 @@ test('Clear finished results moves focus to the results heading, or the page hea
   assert.ok(liveText(second.container).includes('Cleared 1 finished report'));
   await second.unmount();
   second.dom.window.close();
+});
+
+// A run whose files finish one at a time, as analyzeDumpFiles reports them.
+const report = culprit => ({ summary: 's', probableCause: 'c', culprit, recommendations: [], bugCheck: { code: '0x000000D1', name: 'DRIVER_IRQL_NOT_LESS_OR_EQUAL', parameters: [] } });
+const analyzedResult = id => ({ id, status: FileStatus.ANALYZED, report: report(`${id}.sys`) });
+const HOLD_MS = 2800;
+const holdOver = () => act(async () => { await new Promise(resolve => setTimeout(resolve, HOLD_MS + 150)); });
+
+async function runToSummary({ stubs, container }, ids) {
+  await addFiles(stubs, ids.map(id => dumpFile(id, FileStatus.PENDING)));
+  const gates = ids.map(() => deferred());
+  stubs.analyzeDumpFiles = async (files, onProgress, onFileComplete) => {
+    onProgress('analyzing', 'x');
+    for (let i = 0; i < files.length; i += 1) {
+      await gates[i].promise;
+      onFileComplete(analyzedResult(files[i].id));
+    }
+  };
+  globalThis.window.matchMedia = () => ({ matches: true });
+  globalThis.window.HTMLElement.prototype.scrollIntoView = () => {};
+  await act(async () => { button(container, `Analyze ${ids.length} New File(s)`).click(); });
+  for (const gate of gates) await act(async () => { gate.resolve(); await new Promise(resolve => setTimeout(resolve, 5)); });
+  await holdOver();
+}
+
+test('the summary after a multi-file run counts every file, not only the last to finish', async () => {
+  const page = await mountPage();
+  await runToSummary(page, ['one', 'two', 'three']);
+  const summary = page.container.querySelector('#analysis-summary');
+  assert.ok(summary);
+  assert.match(summary.textContent, /3 reports ready/);
+  await page.unmount();
+  page.dom.window.close();
+});
+
+test('clearing the results under an open summary closes it and focuses the visible page heading (issue #379)', async () => {
+  const page = await mountPage();
+  await runToSummary(page, ['one']);
+  const { dom, container } = page;
+  assert.ok(container.querySelector('#analysis-summary'));
+  await clickFocused(dom, button(container, 'Clear finished results'));
+  assert.equal(container.querySelector('#analysis-summary'), null, 'no empty strip');
+  const heading = dom.window.document.activeElement;
+  assert.equal(heading.tagName, 'H1');
+  assert.equal(heading.closest('[hidden]'), null, 'a hidden heading cannot take focus in a browser');
+  await page.unmount();
+  dom.window.close();
+});
+
+test('an earlier rejected file does not hide the summary of a run that worked', async () => {
+  const page = await mountPage();
+  page.stubs.fileError = 'notes.txt is not a dump file';
+  await runToSummary(page, ['one']);
+  assert.match(page.container.textContent, /notes\.txt is not a dump file/);
+  assert.ok(page.container.querySelector('#analysis-summary'));
+  await page.unmount();
+  page.dom.window.close();
+});
+
+test('leaving the page cancels the run', async () => {
+  const { dom, stubs, container, unmount } = await mountPage();
+  await addFiles(stubs, [dumpFile('p1', FileStatus.PENDING)]);
+  let signal;
+  stubs.analyzeDumpFiles = (_files, _p, _c, _u, options) => { signal = options.signal; return new Promise(() => {}); };
+  await act(async () => { button(container, 'Analyze 1 New File(s)').click(); });
+  assert.equal(signal.aborted, false);
+  await unmount();
+  assert.equal(signal.aborted, true);
+  dom.window.close();
 });

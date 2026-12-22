@@ -93,3 +93,8 @@ test('the external status poll starts its deadline on arrival and hands it to th
   const report = calls(fn('generateExternalReport'), 'generateAIReportFromWinDBG')[0];
   assert.ok(hasDeadlineProp(report.arguments.at(-1)), 'generateExternalReport drops the deadline');
 });
+
+test('the DeepSeek leg passes its remaining time to the adapter (issue #207)', () => {
+  const [call] = calls(fn('generateAIContent'), 'generateDeepSeekContent');
+  assert.ok(call.arguments[1].properties.some(p => p.key?.name === 'remainingMs'));
+});

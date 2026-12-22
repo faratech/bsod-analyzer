@@ -141,14 +141,24 @@ function matchers(keys) {
   if (keys.name) codeRes.push(new RegExp(`\\b${keys.name}\\b`, 'i'));
 
   let moduleRe = null;
+  let shortWordRe = null;
   if (keys.module) {
     const stem = keys.module.replace(/\.(sys|dll|exe)$/, '');
     if (stem.length >= 4) moduleRe = new RegExp(`\\b${escapeRegExp(stem)}(?:\\.(?:sys|dll|exe))?\\b`, 'i');
-    else if (stem !== keys.module) moduleRe = new RegExp(`\\b${escapeRegExp(keys.module)}\\b`, 'i');
+    else {
+      // Two- and three-letter names ("usb", "net") are also ordinary words, so
+      // alone they count only in a driver form: abc.sys, abc!Symbol,
+      // MODULE_NAME: abc. The bare word counts next to this crash's stop code.
+      const word = escapeRegExp(stem);
+      const file = stem === keys.module ? `${word}\\.(?:sys|dll|exe)` : escapeRegExp(keys.module);
+      moduleRe = new RegExp(`(?<![\\w.-])(?:${file}\\b|${word}!\\w)|\\bMODULE_NAME:\\s*${word}(?![\\w.-])`, 'i');
+      shortWordRe = new RegExp(`(?<![\\w.-])${word}(?![\\w-]|\\.\\w)`, 'i');
+    }
   }
+  const matchesCode = text => codeRes.some(re => re.test(text));
   return {
-    code: text => codeRes.some(re => re.test(text)),
-    module: text => Boolean(moduleRe && moduleRe.test(text))
+    code: matchesCode,
+    module: text => Boolean(moduleRe?.test(text) || (shortWordRe?.test(text) && matchesCode(text)))
   };
 }
 

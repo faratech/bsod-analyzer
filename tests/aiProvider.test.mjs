@@ -630,3 +630,91 @@ test('Experiential 5xx retry counts the failed attempt alongside the final usage
   assert.equal(metered.usageMetadata.totalTokenCount, 240);
   assert.equal(metered.unmeteredAttempts ?? 0, 0);
 });
+
+const deepSeek = (fetchImpl, options = {}) => generateDeepSeekContent(
+  { model: DEEPSEEK_V4_FLASH_MODEL, contents: 'x', config: {} },
+  { apiKey: 'test-key', sleepImpl: async () => {}, fetchImpl, ...options }
+);
+const okReply = () => new Response(JSON.stringify({
+  choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }], usage: {}
+}), { status: 200 });
+
+test('DeepSeek 502 and 504 are transient: retried, and retryable when they persist (issue #206)', async () => {
+  for (const status of [502, 504]) {
+    let calls = 0;
+    const result = await deepSeek(async () => (++calls === 1 ? new Response('bad gateway', { status }) : okReply()));
+    assert.equal(result.text, '{"ok":true}');
+    assert.equal(calls, 2);
+
+    calls = 0;
+    await assert.rejects(
+      deepSeek(async () => { calls += 1; return new Response('bad gateway', { status }); }),
+      error => error.code === 'AI_UPSTREAM_ERROR' && error.status === status && error.retryable === true
+    );
+    assert.equal(calls, 3);
+  }
+});
+
+// Issue #207: Retry-After was capped at 2 s and its HTTP-date form ignored, so a
+// provider asking for 30 s was called again 28 s too early.
+const adapters = {
+  DeepSeek: deepSeek,
+  OpenRouter: (fetchImpl, options) => generateOpenRouterContent({ contents: 'x', config: {} }, { apiKey: 'k', sleepImpl: async () => {}, fetchImpl, ...options }),
+  OpenAI: (fetchImpl, options) => generateOpenAIContent({ contents: 'x', config: {} }, { apiKey: 'k', sleepImpl: async () => {}, fetchImpl, ...options }),
+  Experiential: (fetchImpl, options) => experiential(fetchImpl, { maxRetries: 1, ...options })
+};
+const busy = (retryAfter, status = 503) => new Response(JSON.stringify({ error: { message: 'busy' } }), { status, headers: { 'Retry-After': retryAfter } });
+
+test('an adapter asked to wait longer than it may stops with a retryable error (issue #207)', async () => {
+  for (const [name, call] of Object.entries(adapters)) {
+    for (const status of [429, 503]) {
+      for (const retryAfter of ['30', new Date(Date.now() + 60_000).toUTCString()]) {
+        const sleeps = [];
+        let calls = 0;
+        await assert.rejects(
+          call(async () => { calls += 1; return busy(retryAfter, status); }, { sleepImpl: async ms => { sleeps.push(ms); } }),
+          error => error instanceof AIProviderError && error.retryable === true && error.status === status,
+          `${name} ${status} ${retryAfter}`
+        );
+        assert.equal(calls, 1, `${name} ${status}: not retried early`);
+        assert.deepEqual(sleeps, []);
+      }
+    }
+  }
+});
+
+test('a Retry-After the leg can afford is waited out in full, seconds or HTTP-date (issue #207)', async () => {
+  const waited = async (retryAfter, options) => {
+    const sleeps = [];
+    let calls = 0;
+    await deepSeek(async () => (++calls === 1 ? busy(retryAfter) : okReply()), { sleepImpl: async ms => { sleeps.push(ms); }, ...options });
+    return sleeps;
+  };
+  assert.deepEqual(await waited('7'), [7000]);
+  assert.deepEqual(await waited('7', { remainingMs: () => 60_000 }), [7000]);
+  const [ms] = await waited(new Date(Date.now() + 6_000).toUTCString());
+  assert.ok(ms > 3_000 && ms <= 6_000, `HTTP-date wait ${ms}`);
+
+  // Not when it would leave no time for the retry.
+  let calls = 0;
+  await assert.rejects(
+    deepSeek(async () => { calls += 1; return busy('7'); }, { remainingMs: () => 8_000 }),
+    error => error.retryable === true && error.status === 503
+  );
+  assert.equal(calls, 1);
+});
+
+test('a retry wait ends when the leg is aborted (issue #207)', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const started = Date.now();
+  const pending = deepSeek(async (_url, { signal }) => {
+    signal.throwIfAborted();
+    calls += 1;
+    return busy('2');
+  }, { signal: controller.signal, sleepImpl: undefined });
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(pending, error => error.code === 'AI_TIMEOUT' && error.retryable === true);
+  assert.equal(calls, 1);
+  assert.ok(Date.now() - started < 1_500, 'the 2 s wait was cut short');
+});

@@ -4,6 +4,7 @@ import {
   SERVER_PROMPT_FILE_NAME,
   buildServerWinDbgPrompt,
   buildWinDbgEvidence,
+  normalizeAnalysisReport,
   parseAndValidateAnalysisReport,
   promptCarriesWinDbgSignal,
   winDbgPromptFileFacts
@@ -221,4 +222,68 @@ test('an unexpected report shape yields valid:false, never a throw (issue #254)'
   }
   assert.equal(result.valid, false);
   assert.match(result.reason, /schema/);
+});
+
+// Issue #209: unknown and mistyped model fields were cached and returned verbatim.
+const FULL_REPORT = {
+  ...BASE_REPORT,
+  bugCheckCode: '0x116',
+  bugCheck: { code: '0x116', name: 'VIDEO_TDR_FAILURE', parameters: ['0x1', { value: '0x2', meaning: 'm' }] },
+  crashLocation: { module: 'nvlddmkm.sys', address: '0xfffff800', offset: '+0x10' },
+  registers: { rip: 'fffff800', r8: '1' },
+  loadedModules: [{ name: 'nvlddmkm', base: '0x1', size: '0x2', timestamp: 't', version: '1.2', isCulprit: true }],
+  driverWarnings: [{ driverName: 'nvlddmkm.sys', displayName: 'NVIDIA', manufacturer: 'NVIDIA', category: 'graphics', issues: ['i'], recommendations: ['r'], isAssociatedWithBugCheck: true }],
+  hardwareError: { isHardwareError: true, errorType: 'GPU', component: 'GPU', severity: 'fatal', details: ['d'], recommendations: ['r'] },
+  parameterAnalysis: [{ parameter: 'Parameter 1', rawValue: '0x1', decoded: 'd', significance: 's' }],
+  failureBucketId: 'AV_nvlddmkm', symbolName: 'nvlddmkm+0x1', imageName: 'nvlddmkm.sys', imageVersion: '1.2.3.4',
+  imageBuild: '1.2', moduleName: 'nvlddmkm', faultAddress: '0x10',
+  systemInfo: { windowsVersion: '10.0.26100', kernelBuild: '26100.1', kernelImageVersion: '10.0.26100.1', systemUptime: '1 day', processName: 'System' },
+  callStack: [{ address: '0x1', module: 'nt', function: 'KeBugCheckEx', offset: '0x0' }]
+};
+
+test('normalizeAnalysisReport keeps every AnalysisReportData field (issue #209)', () => {
+  assert.deepEqual(normalizeAnalysisReport(FULL_REPORT), FULL_REPORT);
+});
+
+test('normalizeAnalysisReport drops unknown fields and mistyped or oversized values (issue #209)', () => {
+  const long = 'x'.repeat(5000);
+  const { valid, report } = parseAndValidateAnalysisReport(JSON.stringify({
+    ...BASE_REPORT,
+    junk: long,
+    bugCheckCode: { evil: true },
+    bugCheck: { code: 26, name: long, parameters: [1, null, { value: long, extra: long }, ...Array(50).fill('p')], extra: 1 },
+    registers: { rip: 'ok', rsp: { a: 1 }, 'not a register': 'x' },
+    systemInfo: { windowsVersion: long, other: 'x' },
+    callStack: ['nt!a', { module: 'nt', extra: long }, ...Array(500).fill({ module: 'nt' })],
+    loadedModules: 'nope',
+    crashLocation: [],
+    parameterAnalysis: [{ rawValue: '0x1', decoded: long, extra: long }, 7],
+    hardwareError: { errorType: 'CPU', extra: long },
+    symbolName: long
+  }));
+  assert.equal(valid, true);
+  assert.deepEqual(Object.keys(report).sort(), [
+    'bugCheck', 'callStack', 'culprit', 'hardwareError', 'parameterAnalysis', 'probableCause',
+    'recommendations', 'registers', 'summary', 'symbolName', 'systemInfo'
+  ]);
+  assert.deepEqual(Object.keys(report.bugCheck), ['code', 'name', 'parameters']);
+  assert.equal(report.bugCheck.code, '26');
+  assert.equal(report.bugCheck.parameters.length, 8);
+  assert.deepEqual(report.registers, { rip: 'ok' });
+  assert.deepEqual(Object.keys(report.systemInfo), ['windowsVersion']);
+  assert.ok(report.callStack.length <= 64);
+  assert.ok(!JSON.stringify(report).includes('x'.repeat(1001)));
+  assert.ok(!JSON.stringify(report).includes('extra'));
+});
+
+test('raw output and AI-availability marks are kept only on reports the server merged (issue #209)', () => {
+  const merged = { ...BASE_REPORT, rawWinDbgOutput: 'kd> '.repeat(5000), aiAvailable: false, aiError: 'AI interpretation unavailable' };
+  assert.deepEqual(normalizeAnalysisReport(merged, { serverMerged: true }), merged);
+  assert.deepEqual(parseAndValidateAnalysisReport(JSON.stringify(merged)).report, BASE_REPORT);
+});
+
+test('the external API report is normalized as server-merged (issue #209)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../server.js', import.meta.url), 'utf8');
+  assert.match(source, /normalizeAnalysisReport\(merged, \{ serverMerged: true \}\)/);
 });

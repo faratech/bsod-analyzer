@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { rolldown } from 'rolldown';
 
@@ -154,4 +155,39 @@ test('0x124 WHEA_UNCORRECTABLE_ERROR Arg1 is the error source type (#318)', () =
   assert.match(explain(0x124, 2, 0xFFFF9A0012345000n), /WHEA_ERROR_RECORD/);
   assert.match(explain(0x124, 3, 0xBE000000n), /MCi_STATUS.*Arg1 = 0.*reserved otherwise/i);
   assert.match(explain(0x124, 4, 0x800400n), /MCi_STATUS.*Arg1 = 0.*reserved otherwise/i);
+});
+
+test('0xC2 Arg1 matches the Microsoft Learn table', () => {
+  assert.match(decoded(0xC2, 1, 0x00n), /zero-byte pool allocation/);
+  assert.match(decoded(0xC2, 1, 0x07n), /already freed/);
+  assert.match(decoded(0xC2, 1, 0x08n), /allocate the pool at an invalid IRQL/);
+  assert.match(decoded(0xC2, 1, 0x09n), /free the pool at an invalid IRQL/);
+  assert.match(decoded(0xC2, 1, 0x0An), /wrong tag/);
+  assert.match(decoded(0xC2, 1, 0x46n), /invalid pool address/);
+  assert.match(decoded(0xC2, 1, 0x9Bn), /tag of 0/);
+  assert.equal(decoded(0xC2, 1, 0x77n), 'Pool violation type 0x77');
+});
+
+const VALIDATED_CODES = [0x0A, 0x1E, 0x50, 0x7E, 0xC2, 0xD1, 0xF5, 0x139];
+
+test('dumpValidator reports missing parameters instead of throwing (issue #193)', async () => {
+  const { validateBugCheckParameters, analyzeBugCheckParameters } = await loadDumpValidator();
+  for (const code of VALIDATED_CODES) {
+    for (let count = 0; count < 4; count++) {
+      const params = [0xC0000005n, 2n, 0n].slice(0, count);
+      const why = `0x${code.toString(16)} with ${count}`;
+      const validation = validateBugCheckParameters(code, params);
+      assert.equal(validation.valid, false, why);
+      assert.deepEqual(validation.errors, [`Expected 4 parameters, got ${count}`], why);
+      const { analysis, likelyCauses } = analyzeBugCheckParameters(code, params);
+      assert.match(analysis, new RegExp(`Only ${count} of 4 parameters`), why);
+      assert.equal(/Parameter 1: 0xc0000005/.test(analysis), count > 0, why);
+      assert.deepEqual(likelyCauses, [], why);
+    }
+  }
+});
+
+test('dumpValidator has no NTSTATUS check that accepts everything (issue #198)', async () => {
+  const source = await fs.readFile(new URL('../utils/dumpValidator.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /isValidNTStatus/);
 });

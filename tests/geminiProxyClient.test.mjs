@@ -741,6 +741,62 @@ test('non-ASCII profile names leave no fragment in the fallback prompt, text or 
 // Issue #367: both prompt builders must hand the dump's names to the text
 // redactor. Here the only profile path lies beyond the 25,000-char strings
 // cap, so the prompt text itself never reveals the name.
+test('the fallback prompt describes bug check parameters as Microsoft documents them', async t => {
+  installBrowserStubs(t);
+  installUploadStub('fail');
+  const { analyzeDumpFiles } = await loadProxy();
+  const promptFor = async (code, params) => {
+    const bytes = new Uint8Array(0x2100);
+    bytes.set(new TextEncoder().encode('PAGEDU64'));
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0x38, code, true);
+    params.forEach((p, i) => view.setBigUint64(0x40 + i * 8, p, true));
+    let prompt = '';
+    globalThis.fetch = async (url, init) => {
+      if (!String(url).includes('generateContent')) return json(404, {});
+      prompt = JSON.stringify(JSON.parse(init.body)).split('BUG CHECK DETECTED').pop();
+      return aiAnswer({ summary: 's', probableCause: 'p', culprit: 'x.sys', recommendations: ['r'] });
+    };
+    await analyzeOne(analyzeDumpFiles, dumpFile({ file: new File([bytes], 'crash.dmp') }));
+    return prompt;
+  };
+  const address = 0xfffff80012345678n;
+  const pageFault = await promptFor(0x50, [address, 2n, address, 0n]);
+  assert.match(pageFault, /Access Type: Write/);
+  assert.doesNotMatch(pageFault, /2=Execute/);
+  const whea = await promptFor(0x124, [4n, address, 0n, 0n]);
+  assert.match(whea, /uncorrectable PCI Express error/);
+  assert.doesNotMatch(whea, /MCE bank number/);
+  assert.doesNotMatch(await promptFor(0x139, [3n, address, address, 0n]), /security cookie/);
+  assert.match(await promptFor(0x133, [1n, 0x1e00n, address, 0n]), /cumulatively/);
+  assert.match(await promptFor(0xC2, [7n, 0n, 0n, 0n]), /already freed/);
+});
+
+test('the shared prompt lists the documented WHEA sources and access types', async () => {
+  const { LOCAL_DUMP_PREFIX } = await import('../shared/promptTemplates.js');
+  assert.match(LOCAL_DUMP_PREFIX, /3=NMI, 4=uncorrectable PCI Express/);
+  assert.doesNotMatch(LOCAL_DUMP_PREFIX, /2 or 8: Execute/);
+});
+
+test('a kernel dump header without a bug check never yields STOP 0x0 in the report (issue #197)', async t => {
+  installBrowserStubs(t);
+  installUploadStub('fail');
+  const { analyzeDumpFiles } = await loadProxy();
+  const reportFor = async (code, text) => {
+    const bytes = new Uint8Array(0x2100);
+    bytes.set(new TextEncoder().encode('PAGEDU64'));
+    new DataView(bytes.buffer).setUint32(0x38, code, true);
+    globalThis.fetch = async url => String(url).includes('generateContent') ? json(200, { text }) : json(404, {});
+    return (await analyzeOne(analyzeDumpFiles, dumpFile({ file: new File([bytes], 'crash.dmp') }))).report;
+  };
+  const answer = JSON.stringify({ summary: 's', probableCause: 'p', culprit: 'x.sys', recommendations: ['r'] });
+  assert.equal((await reportFor(0, answer)).bugCheck, undefined);
+  assert.equal((await reportFor(0xD1, answer)).bugCheck.code, '0x000000D1');
+  // An unreadable AI answer falls back to the dump's own bug check, when there is one.
+  assert.doesNotMatch((await reportFor(0, 'not json at all')).summary, /UNKNOWN|0x0/i);
+  assert.match((await reportFor(0xD1, 'not json at all')).summary, /DRIVER_IRQL_NOT_LESS_OR_EQUAL/);
+});
+
 test('names revealed only beyond the strings cap are still redacted in both fallback prompts (issue #367)', async t => {
   const filler = Array.from({ length: 800 }, (_, i) => `filler string number ${i} abcdefghij\0`).join('');
   const local = minidumpWithStack(0x40000, new Uint8Array(0x400).fill(0xcc));
@@ -759,4 +815,49 @@ test('names revealed only beyond the strings cap are still redacted in both fall
     assert.ok(text.includes('mapped by <user>'), label);
     assert.ok(!text.includes('jsmith'), label);
   }
+});
+
+test('two files at once share one progress card: it shows the one furthest behind', async t => {
+  installBrowserStubs(t);
+  globalThis.setTimeout = () => 0; // A progress event arms the upload's inactivity timeout, which must not fire here.
+  const uploads = [];
+  globalThis.XMLHttpRequest = class {
+    upload = {};
+    open() {}
+    setRequestHeader() {}
+    send() { uploads.push(this); }
+    abort() {}
+    progress(percent) { this.upload.onprogress({ lengthComputable: true, loaded: percent, total: 100 }); }
+    finish() {
+      this.status = 200;
+      this.responseText = JSON.stringify({ success: true, cached: true, cachedAnalysis: 'BUGCHECK_CODE: d1\nIMAGE_NAME: foo.sys', data: { uid: 'x', handle: 'h' } });
+      this.onload();
+    }
+  };
+  const { analyzeDumpFiles } = await loadProxy();
+  const answers = [];
+  globalThis.fetch = async url => (String(url).includes('generateContent') ? new Promise(resolve => answers.push(resolve)) : json(200, { success: true }));
+  const until = async (check, what) => {
+    for (let i = 0; i < 400 && !check(); i += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(check(), what);
+  };
+
+  const card = { stage: null, percent: null };
+  const run = analyzeDumpFiles(
+    [dumpFile({ id: 'a' }), dumpFile({ id: 'b', file: new File([new Uint8Array(5000)], 'b.dmp') })],
+    stage => { card.stage = stage; }, undefined, percent => { card.percent = percent; });
+  await until(() => uploads.length === 2, 'both upload at once');
+  uploads[0].progress(80);
+  uploads[1].progress(10);
+  assert.deepEqual(card, { stage: 'uploading', percent: 10 });
+  uploads[0].progress(90);
+  assert.equal(card.percent, 10, 'the faster upload does not take the card back');
+  uploads[0].finish();
+  await until(() => answers.length === 1, 'the first file reached the AI step');
+  assert.deepEqual(card, { stage: 'uploading', percent: 10 }, 'the second is still uploading');
+  uploads[1].finish();
+  await until(() => answers.length === 2, 'the second file reached the AI step');
+  assert.equal(card.stage, 'analyzing');
+  for (const answer of answers) answer(aiAnswer({ summary: 's', probableCause: 'p', culprit: 'foo.sys', recommendations: ['r'] }));
+  await run;
 });
