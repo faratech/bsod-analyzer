@@ -40,12 +40,6 @@ const validators = {
   isValidHandle: (handle: bigint): boolean => {
     // Handles are typically multiples of 4
     return handle > 0n && (handle & 3n) === 0n;
-  },
-  
-  isValidNTStatus: (status: bigint): boolean => {
-    // NT status codes have specific patterns
-    const severity = (status >> 30n) & 3n;
-    return severity >= 0n && severity <= 3n;
   }
 };
 
@@ -359,12 +353,16 @@ export function validateBugCheckParameters(
     };
   }
   
-  const result = validation.validate(params);
-  
   // Add parameter descriptions to the result
   const description = validation.parameterDescriptions
     .map((desc, i) => `P${i + 1}: ${desc}`)
     .join('\n');
+  
+  if (params.length < 4) {
+    return { valid: false, errors: [`Expected 4 parameters, got ${params.length}`], description };
+  }
+  
+  const result = validation.validate(params);
   
   return { ...result, description };
 }
@@ -524,6 +522,12 @@ export function analyzeBugCheckParameters(
   let analysis = `${bugCheckInfo.name}:\n`;
   let likelyCauses: string[] = [];
   let severity: 'critical' | 'high' | 'medium' | 'low' = 'high';
+  
+  if (params.length < 4) {
+    // Too few parameters to interpret: list what there is, infer no cause.
+    analysis += [`Only ${params.length} of 4 parameters available`, ...params.map((p, i) => `Parameter ${i + 1}: 0x${p.toString(16)}`)].join('\n');
+    return { analysis, severity, likelyCauses };
+  }
   
   switch (bugCheckCode) {
     case 0x0A: // IRQL_NOT_LESS_OR_EQUAL

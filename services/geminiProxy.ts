@@ -1425,7 +1425,7 @@ export const analyzeDumpFiles = async (
                 accurateModuleInfo = parseKernelDump(fileBuffer);
                 if (accurateModuleInfo) {
                     console.log('[Analyzer] Accurate kernel dump parsed successfully');
-                    console.log('[Analyzer] Bug check:', accurateModuleInfo.bugCheck.name);
+                    console.log('[Analyzer] Bug check:', accurateModuleInfo.bugCheck?.name ?? 'none recorded');
                     console.log('[Analyzer] Culprit module:', accurateModuleInfo.culpritModule);
                     console.log('[Analyzer] Module count:', accurateModuleInfo.modules.length);
                 }
@@ -1757,7 +1757,7 @@ ${getBugCheckParameterMeaning(structuredInfo.bugCheckInfo.code, [
             let report = await generateInitialAnalysis(fileLabel, prompt, dumpFile.fileHash, options?.signal);
 
             // If AI failed but we have accurate structured data, generate a basic analysis
-            if (report.summary.includes('malformed response') && (accurateModuleInfo || structuredInfo.bugCheckInfo)) {
+            if (report.summary.includes('malformed response') && (accurateModuleInfo?.bugCheck || structuredInfo.bugCheckInfo)) {
                 console.log('[Analyzer] AI response failed but we have structured data - generating fallback analysis');
                 const bugName = accurateModuleInfo?.bugCheck?.name ?? structuredInfo.bugCheckInfo?.name ?? 'UNKNOWN';
                 const bugCode = accurateModuleInfo?.bugCheck?.code ?? structuredInfo.bugCheckInfo?.code ?? 0;
