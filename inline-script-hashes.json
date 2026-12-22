@@ -1,8 +1,0 @@
-{
-  "hashes": [
-    "'sha256-YLv1E1nsZ992Y3GRvhdIof63llIG/FdZumBLNszmyvM='",
-    "'sha256-so+anjbeREWVuGx6nFMn2juqX0lyTPwaLfbL0kzTtMk='"
-  ],
-  "generated": "2026-06-23T19:02:35.315Z",
-  "cspDirective": "script-src 'self' 'sha256-YLv1E1nsZ992Y3GRvhdIof63llIG/FdZumBLNszmyvM=' 'sha256-so+anjbeREWVuGx6nFMn2juqX0lyTPwaLfbL0kzTtMk='"
-}

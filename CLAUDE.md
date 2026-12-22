@@ -197,7 +197,8 @@ After a scan the summary strip can show a wand button ("Ask BSOD AI") that opens
   (`tests/dumpParserBugCheck.test.mjs`).
 - Each fake Redis client (e.g. in `tests/cacheIntegration.test.mjs`)
   implements only the operations the code under test uses — add any new
-  command to the fake too, or calls silently return nothing instead of failing.
+  command to the fake too. In `cacheIntegration` a call to a missing one fails
+  the test; in an unguarded fake it silently looks like a cache miss.
 - `tests/cacheZstdDictionary.test.mjs` and `tests/upstashBinary.test.mjs`
   exercise the RESP2/binary envelope logic directly; the old Lua lease/job
   scripts are gone with the stateless refactor, so there is nothing to run
@@ -206,7 +207,7 @@ After a scan the summary strip can show a wand button ("Ask BSOD AI") that opens
 ## Security Architecture (6 Layers)
 
 1. **Content Security Policy** - Script validation, no unsafe-eval
-2. **Subresource Integrity** - SHA-384 hashes for all assets via `generate-sri.js`
+2. **Subresource Integrity** - SHA-384 hashes for all assets via `scripts/generate-sri.js`: `integrity` attributes on the tags in the HTML, and an inline import map (`integrity` field) for lazily imported JS chunks. A missing file or hash fails the build
 3. **Prompt Validation** - BSOD keyword requirements, abuse pattern blocking
 4. **Session Management** - Stateless HMAC-SHA256 signed session cookie (`server/sessionToken.js`), HttpOnly/Secure/SameSite
 5. **Rate Limiting** - 50 requests/hour, 100K tokens/hour per session
