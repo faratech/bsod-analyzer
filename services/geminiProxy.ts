@@ -8,7 +8,6 @@ import { parseDumpFile as parseKernelDump, KernelDumpResult } from '../utils/ker
 import { findMatchingPattern, getEnhancedRecommendations, analyzeCrashContext } from '../utils/knownPatterns';
 import { getParameterExplanation } from '../utils/crashPatternDatabase';
 import { FILE_SIZE_THRESHOLDS, PROCESSING_LIMITS } from '../constants';
-import { analyzeMemoryPatterns } from '../utils/memoryPatternAnalyzer';
 import { extractDriverVersions, identifyOutdatedDrivers } from '../utils/peParser';
 import { MinidumpParser } from '../utils/minidumpStreams.js';
 import { formatMachineType } from '../utils/machineType.js';
@@ -1483,22 +1482,6 @@ export const analyzeDumpFiles = async (
                     rawExtractedStrings
                 ) : null;
 
-            // Analyze memory patterns for additional corruption detection
-            let memoryPatternAnalysis;
-            try {
-                // Skip memory pattern scanning for large files (above 5MB) on client
-                // to avoid blocking the UI thread with billions of loop iterations
-                if (fileBuffer.byteLength > 5 * 1024 * 1024) {
-                    memoryPatternAnalysis = { summary: 'Skipped for large dump file.' };
-                } else {
-                    memoryPatternAnalysis = analyzeMemoryPatterns(fileBuffer);
-                    console.log('[Analyzer] Memory pattern analysis complete:', memoryPatternAnalysis.summary);
-                }
-            } catch (error) {
-                console.error('[Analyzer] Memory pattern analysis failed:', error);
-                memoryPatternAnalysis = null;
-            }
-            
             // Extract driver versions and check for outdated drivers
             let outdatedDrivers: Array<{ name: string; version: string; status: string }> = [];
             try {

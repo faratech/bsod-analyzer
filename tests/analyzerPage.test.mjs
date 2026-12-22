@@ -86,7 +86,7 @@ async function loadHarness() {
       load: id => (id === 'harness' ? HARNESS : id.startsWith('\0stub:') ? STUBS[id.slice('\0stub:'.length)] : null),
     }],
   });
-  const { output } = await bundle.generate({ format: 'esm' });
+  const { output } = await bundle.generate({ format: 'esm', codeSplitting: false });
   return import(`data:text/javascript;base64,${Buffer.from(output[0].code, 'utf8').toString('base64')}`);
 }
 

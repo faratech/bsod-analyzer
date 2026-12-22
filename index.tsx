@@ -4,6 +4,7 @@ import { BrowserRouter } from 'react-router-dom';
 import AppShell from './AppRouter';
 import { installChunkPreloadRecovery } from './utils/chunkReload';
 import './styles.css';
+import './styles/adsense-fix.css'; // after styles.css: it overrides some of its ad rules
 
 // A lazy chunk's JS or CSS that fails to preload (stale hashes after a deploy)
 // reloads the page once instead of surfacing an error.

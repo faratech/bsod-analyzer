@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { rolldown } from 'rolldown';
 
@@ -14,7 +17,7 @@ async function loadZipSecurity() {
     platform: 'browser',
     logLevel: 'silent',
   });
-  const { output } = await bundle.generate({ format: 'esm' });
+  const { output } = await bundle.generate({ format: 'esm', codeSplitting: false });
   return import(`data:text/javascript;base64,${Buffer.from(output[0].code, 'utf8').toString('base64')}`);
 }
 
@@ -137,4 +140,26 @@ test('an entry lying about its size still stops at its declared size and only dr
   assert.equal(errors.length, 1);
   assert.match(errors[0], /bomb\.dmp/);
   assert.match(errors[0], /exceeds its declared size/);
+});
+
+test('JSZip is loaded only when a ZIP is opened, and a failed load says what to do', async () => {
+  const bundle = await rolldown({ input: path.join(root, 'utils', 'zipSecurity.ts'), platform: 'browser', logLevel: 'silent' });
+  const { output } = await bundle.generate({ format: 'esm' });
+  const [entry, ...lazy] = output;
+  assert.doesNotMatch(entry.code, /JSZip v3|loadAsync=function/, 'not in the page chunk');
+  assert.ok(lazy.some(chunk => /jszip/i.test(chunk.fileName)));
+  // The lazy chunk is gone, as after a deploy.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bsod-zip-chunks-'));
+  try {
+    for (const chunk of output) {
+      if (!/jszip/i.test(chunk.fileName)) await fs.writeFile(path.join(dir, chunk.fileName), chunk.code);
+    }
+    await fs.writeFile(path.join(dir, 'package.json'), '{"type":"module"}');
+    const broken = await import(pathToFileURL(path.join(dir, entry.fileName)).href);
+    const { files, errors } = await broken.extractZipSafely(new File(['PK'], 'a.zip'));
+    assert.deepEqual(files, []);
+    assert.match(errors[0], /could not be loaded/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

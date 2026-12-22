@@ -95,3 +95,35 @@ test('minidump module names are reduced to their bare filename', async () => {
   assert.equal(module.name, 'ntoskrnl.exe');
   assert.equal(module.baseAddress, 0xfffff80339a00000n);
 });
+
+test('a crafted module list cannot make the parser decode one huge name thousands of times', async () => {
+  const { MinidumpParser, MinidumpStreamType } = await loadMinidumpParser();
+  const SIZE = 1024 * 1024;
+  const COUNT = 5_000;
+  const LIST = 0x100;
+  const NAME = LIST + 4 + COUNT * 108;
+  const buffer = new ArrayBuffer(SIZE);
+  const view = new DataView(buffer);
+  view.setUint32(0, 0x504d444d, true);
+  view.setUint32(8, 1, true);
+  view.setUint32(12, 0x20, true);
+  view.setUint32(0x20, MinidumpStreamType.ModuleListStream, true);
+  view.setUint32(0x24, 4 + COUNT * 108, true);
+  view.setUint32(0x28, LIST, true);
+  view.setUint32(LIST, COUNT, true);
+  for (let i = 0; i < COUNT; i += 1) view.setUint32(LIST + 4 + i * 108 + 20, NAME, true);
+  view.setUint32(NAME, SIZE - NAME - 4, true);
+
+  const started = performance.now();
+  const modules = new MinidumpParser(buffer).getModules();
+  const elapsed = performance.now() - started;
+  assert.equal(modules.length, 4096);
+  assert.equal(modules[0].name, '');
+  assert.ok(elapsed < 1000, `took ${elapsed.toFixed(0)} ms`);
+
+  // An ordinary path is still read.
+  const path16 = 'C:\\Windows\\System32\\ntdll.dll';
+  view.setUint32(NAME, path16.length * 2, true);
+  [...path16].forEach((ch, i) => view.setUint16(NAME + 4 + i * 2, ch.charCodeAt(0), true));
+  assert.equal(new MinidumpParser(buffer).getModules()[0].name, 'ntdll.dll');
+});

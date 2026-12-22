@@ -95,6 +95,12 @@ export interface MinidumpThread {
     framePointer: bigint;
 }
 
+// Both values come from the dump. Without a cap, a crafted file can point tens of
+// thousands of modules at one multi-megabyte name and freeze the page. Real
+// processes load a few hundred modules, with paths far below 2,048 characters.
+const MAX_MODULES = 4096;
+const MAX_MODULE_PATH_BYTES = 4096;
+
 export interface MinidumpException {
     exceptionCode: number;
     exceptionFlags: number;
@@ -172,7 +178,7 @@ export class MinidumpParser {
         const numberOfModules = this.view.getUint32(stream.rva, true);
         let offset = stream.rva + 4;
         
-        for (let i = 0; i < numberOfModules && offset + 108 <= this.buffer.byteLength; i++) {
+        for (let i = 0; i < Math.min(numberOfModules, MAX_MODULES) && offset + 108 <= this.buffer.byteLength; i++) {
             const module: MinidumpModule = {
                 baseAddress: this.view.getBigUint64(offset, true),
                 size: this.view.getUint32(offset + 8, true),
@@ -203,8 +209,10 @@ export class MinidumpParser {
             // and driver-version lookups — which all compare bare names — work.
             if (module.nameRva && module.nameRva + 4 < this.buffer.byteLength) {
                 const nameLength = this.view.getUint32(module.nameRva, true);
-                const fullName = this.extractUnicodeString(module.nameRva + 4, nameLength);
-                module.name = fullName.split(/[\\/]/).pop() ?? fullName;
+                if (nameLength <= MAX_MODULE_PATH_BYTES) {
+                    const fullName = this.extractUnicodeString(module.nameRva + 4, nameLength);
+                    module.name = fullName.split(/[\\/]/).pop() ?? fullName;
+                }
             }
             
             modules.push(module);

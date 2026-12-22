@@ -162,3 +162,13 @@ test('the sticky ad bar is tall enough for its capped ad unit plus its padding (
   // The unit is capped at the bar's content box, never more.
   assert.equal(unit.style.maxHeight, `calc(var(--sticky-ad-height) - ${height[2]})`);
 });
+
+test('each stylesheet is loaded once, through the entry script and in order', () => {
+  // Linking them in index.html too shipped every rule twice (27 KB gzip more).
+  assert.doesNotMatch(read('index.html'), /rel="stylesheet"/);
+  assert.match(read('index.tsx'), /import '\.\/styles\.css';\nimport '\.\/styles\/adsense-fix\.css'/);
+});
+
+test('-webkit-backdrop-filter comes before the standard property (the CSS minifier drops the standard one otherwise)', () => {
+  assert.doesNotMatch(read('styles.css'), /[^-]backdrop-filter:[^;]+;\s*-webkit-backdrop-filter/);
+});
