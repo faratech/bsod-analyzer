@@ -66,7 +66,6 @@ const BsodAiChat: React.FC<{ files: DumpFile[]; onClose: () => void }> = ({ file
         getBsodAiStatus().then(status => {
             if (!alive.current) return;
             setLimit(status.limit);
-            setRemaining(status.limit);
             setPhase(!status.enabled ? 'off' : status.pass ? 'ready' : 'verify');
         });
     }, []);
@@ -234,7 +233,7 @@ const BsodAiChat: React.FC<{ files: DumpFile[]; onClose: () => void }> = ({ file
                     </div>
                 </form>
                 <div className="ai-meta">
-                    <span>{remaining !== undefined && limit !== undefined ? `${remaining} of ${limit} questions left this hour` : ''}</span>
+                    <span>{limit === undefined ? '' : remaining !== undefined ? `${remaining} of ${limit} questions left this hour` : `Up to ${limit} questions an hour`}</span>
                     <span>gpt-6-luna · AI can be wrong</span>
                 </div>
             </footer>

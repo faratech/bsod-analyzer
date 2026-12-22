@@ -398,6 +398,16 @@ test('switching to another crash mid-answer cancels it and starts clean', async 
   await view.unmount();
 });
 
+test('a reopened chat does not claim a full allowance it cannot know (issue #431)', async () => {
+  const { dom, container, view } = await open({});
+  assert.match(container.textContent, /Up to 8 questions an hour/);
+  assert.doesNotMatch(container.textContent, /8 of 8/);
+  script['/api/bsod-ai/ask'] = { json: { success: true, answer: 'Yes.', evidence: [], remaining: 5 } };
+  await typeAndSend(dom, container, 'Which driver is it?');
+  assert.match(container.textContent, /5 of 8 questions left this hour/);
+  await view.unmount();
+});
+
 test('closing the chat mid-answer cancels the request', async () => {
   const { dom, container, view } = await open({});
   let release;
