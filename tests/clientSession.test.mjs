@@ -24,7 +24,7 @@ async function load(entry) {
       load: id => (id === 'entry' ? entry : null)
     }]
   });
-  const { output } = await bundle.generate({ format: 'esm' });
+  const { output } = await bundle.generate({ format: 'esm', codeSplitting: false });
   // A fresh URL gives each test its own module state (session, tier).
   return import(`data:text/javascript;base64,${Buffer.from(output[0].code, 'utf8').toString('base64')}#${++bundles}`);
 }
