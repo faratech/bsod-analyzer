@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,6 +15,23 @@ import {
   setCachedAnalysis,
 } from '../services/cache.js';
 import { isZstdEnvelope } from '../services/cacheCodec.js';
+
+// The cache fails open, so calling an operation a fake lacks would look like a
+// cache miss. Each such call is recorded and fails the test (issue #183).
+const missingOperations = [];
+function strictFake(name, client) {
+  return new Proxy(client, {
+    get(target, operation) {
+      if (operation in target) return target[operation];
+      missingOperations.push(`${name}.${String(operation)}`);
+      throw new Error(`the fake ${name} client has no ${String(operation)}()`);
+    }
+  });
+}
+
+afterEach(() => {
+  assert.deepEqual(missingOperations.splice(0), [], 'operations missing from the fake Redis clients');
+});
 
 function createFakeClients() {
   const values = new Map();
@@ -86,7 +103,11 @@ function createFakeClients() {
     },
   };
 
-  return { redisClient, analysisClient, values, ttls, events };
+  return {
+    redisClient: strictFake('redis', redisClient),
+    analysisClient: strictFake('analysis', analysisClient),
+    values, ttls, events
+  };
 }
 
 function trainedDictionaryFixture() {
@@ -175,6 +196,14 @@ test('cache service publishes dictionaries before zstd entries and merges model 
   assert.equal((await getCachedAnalysis(hash)).windbgOutput, 'replacement');
 });
 
+test('an operation the fake lacks is recorded, although the cache answers it as a miss (issue #183)', async () => {
+  const fake = createFakeClients();
+  delete fake.analysisClient.get;
+  initCache({ redisClient: fake.redisClient, analysisClient: fake.analysisClient });
+  assert.equal(await getCachedAnalysis('0123012301230123'), null);
+  assert.deepEqual(missingOperations.splice(0), ['analysis.get']);
+});
+
 test('a cache write is one read plus one write, and existence checks never download values', async () => {
   const fake = createFakeClients();
   initCache({ redisClient: fake.redisClient, analysisClient: fake.analysisClient });
@@ -255,20 +284,20 @@ test('quota errors trip the breaker, reads fail open, and a re-probe turns the c
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const fake = createFakeClients();
   let quotaExceeded = true;
-  const flakyAnalysis = {
+  const flakyAnalysis = strictFake('analysis', {
     ...fake.analysisClient,
     async get(key) {
       if (quotaExceeded) throw new Error('ERR max requests limit exceeded. Limit: 500000, Usage: 500000');
       return fake.analysisClient.get(key);
     }
-  };
-  const flakyRedis = {
+  });
+  const flakyRedis = strictFake('redis', {
     ...fake.redisClient,
     async ping() {
       if (quotaExceeded) throw new Error('ERR max requests limit exceeded. Limit: 500000, Usage: 500000');
       return 'PONG';
     }
-  };
+  });
   initCache({ redisClient: flakyRedis, analysisClient: flakyAnalysis });
 
   assert.equal(await getCachedAnalysis('9999aaaabbbbcccc'), null);

@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname } from 'path';
 import { routePreloadTags } from './routePreloads.mjs';
+import { ROUTES } from './prerenderRoutes.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = path.join(__dirname, '..');
@@ -100,23 +101,11 @@ console.log(`[prerender] / -> index.prerendered.html (${homeBytes} bytes; #root 
 // --- Inner routes: each page is React.lazy(), so they need the Suspense-aware
 // renderAsync. Each result is validated against a content marker so we never ship a
 // page that only captured the <Loader/> fallback (i.e. the lazy chunk didn't resolve).
-// A route that errors or doesn't resolve is SKIPPED (not fatal) — it simply falls
-// back to the client-rendered shell, so the build never breaks on one bad route.
+// A route that errors or doesn't resolve fails the build (issue #184).
 // Filenames are <route>.html; server.js scans dist/prerendered/ and serves each by route.
-const ROUTES = [
-  { path: '/about',         file: 'about.html',         chunk: 'About',         marker: 'Our Mission' },
-  { path: '/documentation', file: 'documentation.html', chunk: 'Documentation', marker: 'Getting Started' },
-  { path: '/donate',        file: 'donate.html',        chunk: 'Donate',        marker: 'Why Donate' },
-  { path: '/analyzer',      file: 'analyzer.html',      chunk: 'Analyzer',      marker: 'BSOD Dump Analyzer' },
-  { path: '/stats',         file: 'stats.html',         chunk: 'Stats',         marker: 'Crash Statistics' },
-  { path: '/privacy',       file: 'privacy.html',       chunk: 'Privacy',       marker: 'The short version' },
-];
-
 const prerenderedDir = path.join(distDir, 'prerendered');
 fs.mkdirSync(prerenderedDir, { recursive: true });
 
-let ok = 0;
-let skipped = 0;
 for (const r of ROUTES) {
   try {
     const html = await renderAsync(r.path);
@@ -128,23 +117,13 @@ for (const r of ROUTES) {
         'the page would ship a Loader with its content hidden. Keep progressiveChunkSize: Infinity in entry-server.tsx.');
     }
     if (!html || !html.includes(r.marker)) {
-      console.warn(
-        `[prerender] ${r.path} SKIPPED: content marker "${r.marker}" not found ` +
-        `(${html ? html.length : 0} chars) — route falls back to the client-rendered shell.`
-      );
-      skipped++;
-      continue;
+      fail(`${r.path}: content marker "${r.marker}" not found (${html ? html.length : 0} chars).`);
     }
     const bytes = writePrerendered(path.join(prerenderedDir, r.file), html, r.path, r.chunk);
     console.log(`[prerender] ${r.path} -> prerendered/${r.file} (${bytes} bytes; #root ${html.length} chars)`);
-    ok++;
   } catch (e) {
-    console.warn(
-      `[prerender] ${r.path} SKIPPED: render error — ${e && e.message ? e.message : e}. ` +
-      `Route falls back to the client-rendered shell.`
-    );
-    skipped++;
+    fail(`${r.path}: render error — ${e && e.message ? e.message : e}`);
   }
 }
 
-console.log(`[prerender] done: 1 homepage + ${ok} inner route(s) prerendered, ${skipped} skipped.`);
+console.log(`[prerender] done: 1 homepage + ${ROUTES.length} inner route(s) prerendered.`);

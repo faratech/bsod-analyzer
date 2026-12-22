@@ -139,6 +139,24 @@ export const CSP_MODE = ['report-only', 'enforce'].includes(process.env.CSP_MODE
   ? process.env.CSP_MODE
   : 'report-only';
 
+// Script types the browser runs inline, and so checks against script-src. Any
+// other type (JSON-LD, text/template) is a data block that CSP never looks at.
+const JS_MIME_TYPE = /^(?:text\/(?:javascript(?:1\.[0-5])?|ecmascript|jscript|livescript|x-(?:java|ecma)script)|application\/(?:x-)?(?:java|ecma)script)$/;
+const INLINE_SCRIPT_KEYWORDS = new Set(['module', 'importmap', 'speculationrules']);
+
+function isCspCheckedInlineScript(attributeText) {
+  const attributes = new Map();
+  for (const [, name, double, single, bare] of attributeText.matchAll(/([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+    // The first of two attributes with the same name wins, as in the browser.
+    if (!attributes.has(name.toLowerCase())) attributes.set(name.toLowerCase(), double ?? single ?? bare ?? '');
+  }
+  if (attributes.has('src')) return false;
+  const type = attributes.get('type');
+  if (!type) return true;
+  const normalized = type.trim().toLowerCase();
+  return INLINE_SCRIPT_KEYWORDS.has(normalized) || JS_MIME_TYPE.test(normalized);
+}
+
 // Extract inline <script> contents and return their CSP source expressions.
 // Exported so server.js and tests share one implementation. `sha256` must be a
 // base64-digesting hash function — supplied by the caller, not defaulted.
@@ -150,9 +168,9 @@ export function computeInlineScriptSources(html, { sha256 }) {
   // HTML comments are matched (and skipped) in the same pass, so a comment that
   // mentions a script tag can't start a bogus match that swallows the real
   // script's bytes and leaves it unhashed.
-  const scripts = String(html || '').matchAll(/<!--[\s\S]*?-->|<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi);
-  for (const [, content] of scripts) {
-    if (!content || !content.trim()) continue;
+  const scripts = String(html || '').matchAll(/<!--[\s\S]*?-->|<script((?:[\s/](?:"[^"]*"|'[^']*'|[^"'>])*)?)>([\s\S]*?)<\/script>/gi);
+  for (const [, attributeText, content] of scripts) {
+    if (!content || !content.trim() || !isCspCheckedInlineScript(attributeText || '')) continue;
     hashes.add(`'sha256-${sha256(content)}'`);
   }
   return [...hashes];
@@ -222,7 +240,9 @@ export function createSecurityHeadersMiddleware({
     if (!embeddable) {
       res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     }
-    res.setHeader('X-XSS-Protection', '1; mode=block');
+    // The old XSS auditor could itself be abused, so it is switched off; the CSP
+    // is the protection (issue #186).
+    res.setHeader('X-XSS-Protection', '0');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
     res.setHeader('Content-Security-Policy', policy.csp);
@@ -230,7 +250,11 @@ export function createSecurityHeadersMiddleware({
       res.setHeader('Content-Security-Policy-Report-Only', policy.cspReportOnly);
     }
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    // Images and other files stay loadable from other sites. API answers are only
+    // read by this app's own pages (the embed included, it is same-origin) and by
+    // servers, which ignore the header (issue #186).
+    const isApi = /^\/api(?:[/?]|$)/i.test(req.path || req.url || '');
+    res.setHeader('Cross-Origin-Resource-Policy', isApi ? 'same-origin' : 'cross-origin');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     next();
   };

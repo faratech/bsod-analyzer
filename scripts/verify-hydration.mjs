@@ -15,6 +15,7 @@ import fs from 'fs';
 import path from 'path';
 import { pathToFileURL, fileURLToPath } from 'url';
 import { dirname } from 'path';
+import { ROUTES } from './prerenderRoutes.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = path.join(__dirname, '..');
@@ -117,6 +118,12 @@ const files = fs.existsSync(prerenderedDir)
   ? fs.readdirSync(prerenderedDir).filter((f) => f.endsWith('.html')).sort()
   : [];
 if (!files.length) fail('no dist/prerendered/*.html to verify — run the prerender first.');
+for (const { path: route, file, marker } of ROUTES) {
+  if (!files.includes(file)) fail(`${route} has no dist/prerendered/${file}.`);
+  if (!fs.readFileSync(path.join(prerenderedDir, file), 'utf-8').includes(marker)) {
+    fail(`${file} does not contain "${marker}".`);
+  }
+}
 for (const f of files) {
   const route = '/' + f.replace(/\.html$/, '');
   const shipped = new JSDOM(fs.readFileSync(path.join(prerenderedDir, f), 'utf-8'));

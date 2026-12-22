@@ -80,15 +80,44 @@ test('computeInlineScriptSources hashes inline scripts only (issue #74)', () => 
     <script src="/assets/app.js"></script>
     <script>window.__FLAG__ = false;</script>
     <script type="application/json">{"seed":1}</script>
+    <script type="module">boot()</script>
     <script>   </script>
   </head></html>`;
   const sources = computeInlineScriptSources(html, {
     sha256: (content) => `hash-${content.trim().length}`
   });
-  // External and whitespace-only scripts are skipped; each unique inline
-  // script contributes exactly one source expression.
+  // External and whitespace-only scripts and data blocks are skipped; each
+  // unique inline script contributes exactly one source expression.
   assert.equal(sources.length, 2);
   assert.ok(sources.every(s => /^'sha256-hash-\d+'$/.test(s)));
+});
+
+test('inline scripts are told apart by a real src attribute and by type (issue #182)', () => {
+  const hashedFor = attributes => computeInlineScriptSources(`<script${attributes}>run()</script>`, { sha256: c => c }).length === 1;
+  for (const attributes of ['', ' data-src=x', ' data-src="a.js"', ' data-note="src=x > y"', ' async data-x', ' type=""',
+    ' type="text/javascript"', ' type=TEXT/JavaScript', ' type="application/javascript"', ' type="module"',
+    ' type="importmap"', ' type="speculationrules"']) {
+    assert.equal(hashedFor(attributes), true, `hash <script${attributes}>`);
+  }
+  for (const attributes of [' src=/a.js', ' src="/a.js"', ' SRC = "/a.js"', ' defer src', ' type="text/template"',
+    ' type="application/ld+json"', ' type="application/json"', ' type="text/x-handlebars"']) {
+    assert.equal(hashedFor(attributes), false, `skip <script${attributes}>`);
+  }
+});
+
+test('the XSS auditor is off and only API answers refuse cross-origin embedding (issue #186)', () => {
+  const headersOn = path => {
+    const headers = {};
+    createSecurityHeadersMiddleware()({ path }, { setHeader: (name, value) => { headers[name] = value; } }, () => {});
+    return headers;
+  };
+  for (const path of ['/', '/stats/embed', '/og-image.webp', '/assets/index-abc.js', '/apiary']) {
+    assert.equal(headersOn(path)['X-XSS-Protection'], '0', path);
+    assert.equal(headersOn(path)['Cross-Origin-Resource-Policy'], 'cross-origin', path);
+  }
+  for (const path of ['/api/stats', '/api/auth/session']) {
+    assert.equal(headersOn(path)['Cross-Origin-Resource-Policy'], 'same-origin', path);
+  }
 });
 
 test('report-only mode enforces the legacy policy and stages the hashed policy', async () => {
