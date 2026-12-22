@@ -98,6 +98,17 @@ function readRetryAfterMs(xhr: XMLHttpRequest): number | undefined {
     }
 }
 
+// The session is gone and could not be renewed. Not a WinDBG failure: the
+// analyzer recognizes this message and asks for the security check instead of
+// falling back to local analysis (issue #214).
+function createSessionLostError(): Error & { code: string } {
+    return Object.assign(new Error('Turnstile verification required'), { code: 'TURNSTILE_REQUIRED' });
+}
+
+function isSessionLost(errorData: { code?: string }): boolean {
+    return ['NO_SESSION', 'INVALID_SESSION', 'TURNSTILE_REQUIRED'].includes(errorData?.code ?? '');
+}
+
 function isRetryableUploadError(error: unknown): boolean {
     const err = error as UploadError;
     return err?.retryable === true || err?.code === 'WINDBG_UPLOAD_TIMEOUT' || err?.code === TRANSIENT_UPLOAD_CODE;
@@ -259,7 +270,7 @@ export async function checkCacheStatus(files: File[]): Promise<Map<File, { hash:
         }
 
         // Check cache status via API
-        const response = await fetch('/api/cache/check', {
+        const requestCheck = () => fetch('/api/cache/check', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'include',
@@ -271,11 +282,15 @@ export async function checkCacheStatus(files: File[]): Promise<Map<File, { hash:
             })
         });
 
-        if (!response.ok) {
-            if (response.status === 401) {
-                const errorData = await response.json().catch(() => ({}));
-                handleSessionError(errorData);
+        let response = await requestCheck();
+        if (response.status === 401) {
+            const errorData = await response.json().catch(() => ({}));
+            if (handleSessionError(errorData) && await initializeSession(true)) {
+                response = await requestCheck();
             }
+        }
+
+        if (!response.ok) {
             console.warn('[WinDBG] Cache check failed:', response.status);
             // Return all as not cached on error
             for (const { file, hash } of fileHashes) {
@@ -457,6 +472,10 @@ export async function uploadToWinDBG(
             }
             if (xhr.status === 401) {
                 handleSessionError(data as unknown as { code?: string; [key: string]: unknown });
+                if (isSessionLost(data)) {
+                    reject(createSessionLostError());
+                    return;
+                }
             }
             // Keep the server's own code (e.g. a retryable 504 or a 422
             // WINDBG_UPLOAD_REJECTED). A gateway 5xx without one is transient
@@ -560,7 +579,11 @@ export async function downloadAnalysis(uid: string, signal?: AbortSignal): Promi
             const refreshed = await initializeSession(true);
             if (refreshed) {
                 response = await fetchDownload();
+            } else {
+                throw createSessionLostError();
             }
+        } else if (isSessionLost(errorData)) {
+            throw createSessionLostError();
         }
     }
 
@@ -768,6 +791,7 @@ export async function analyzeWithWinDBG(
                             continue;
                         }
                     }
+                    if (isSessionLost(errorData)) throw createSessionLostError();
                 }
                 throw new Error(`Status check failed with HTTP ${response.status}`);
             }

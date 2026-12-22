@@ -112,7 +112,9 @@ async function requestSession(): Promise<boolean> {
   }
 }
 
-// Handle session errors in API responses
+// Handle session errors in API responses. True means re-initializing the
+// session and retrying once is worthwhile; TURNSTILE_REQUIRED clears the state
+// but returns false, because only a new security check can help.
 export function handleSessionError(error: { code?: string; [key: string]: unknown }): boolean {
   if (error.code === 'NO_SESSION' || error.code === 'INVALID_SESSION') {
     // Session expired or invalid - need to re-initialize

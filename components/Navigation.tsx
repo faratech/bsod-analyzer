@@ -5,6 +5,7 @@ import ThemeToggle from './ThemeToggle';
 import ClientOnly from './ClientOnly';
 import AccountWidget from './AccountWidget';
 import { SSO_ENABLED } from '../services/featureFlags';
+import { normalizeRoutePath } from '../shared/routePath.js';
 
 const Navigation: React.FC = () => {
     const location = useLocation();
@@ -12,7 +13,7 @@ const Navigation: React.FC = () => {
     const toggleRef = useRef<HTMLButtonElement>(null);
     const mobileNavRef = useRef<HTMLElement>(null);
     
-    const isActive = (path: string) => location.pathname === path;
+    const isActive = (path: string) => normalizeRoutePath(location.pathname) === path;
     
     const toggleMobileMenu = () => {
         setIsMobileMenuOpen(!isMobileMenuOpen);

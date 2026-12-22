@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, useCallback, ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, useCallback, ReactNode } from 'react';
 import {
   WfUser,
   fetchSessionIdentity,
@@ -44,6 +44,10 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [user, setUser] = useState<WfUser | null>(null);
   const [signedOut, setSignedOut] = useState(() => SSO_ENABLED && isForumAutoSignInSuppressed());
 
+  // Bumped by signOut: an identity check that started before it must not sign
+  // the visitor back in when it returns (issue #216).
+  const signOutGeneration = useRef(0);
+
   const applyUser = useCallback((u: WfUser | null, t: Tier) => {
     setUser(u);
     setTier(t);
@@ -59,11 +63,24 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
   }, []);
 
+  // Exchanges a forum token, unless the visitor signed out after `generation`.
+  // A sign-out during the exchange can reach the server first, so the identity
+  // the exchange then put in the session is cleared again.
+  const exchangeUnlessSignedOut = useCallback(async (token: string, generation: number) => {
+    if (signOutGeneration.current !== generation) return null;
+    const u = await exchangeToken(token);
+    if (signOutGeneration.current === generation) return u;
+    await clearForumIdentity();
+    return null;
+  }, []);
+
   const resolve = useCallback(async () => {
+    const generation = signOutGeneration.current;
     // 0) Redirect-fallback token in the URL fragment takes priority.
     const cb = consumeCallbackToken();
     if (cb?.token) {
-      const u = await exchangeToken(cb.token);
+      const u = await exchangeUnlessSignedOut(cb.token, generation);
+      if (signOutGeneration.current !== generation) return;
       if (u) {
         applyUser(u, u.tier);
         setStatus('ready');
@@ -91,7 +108,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // timeout/CORS failure returns null and lets the existing BSOD session stand.
     const who = await silentWhoami();
     if (who?.logged_in && who.token) {
-      const u = await exchangeToken(who.token);
+      const u = await exchangeUnlessSignedOut(who.token, generation);
       if (u) {
         applyUser(u, u.tier);
         setStatus('ready');
@@ -107,6 +124,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     // 2) If XenForo could not be reached, preserve an existing BSOD session.
     const existing = await fetchSessionIdentity();
+    if (signOutGeneration.current !== generation) return;
     if (existing?.user) {
       applyUser(existing.user, existing.tier);
       setStatus('ready');
@@ -116,7 +134,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     // Anonymous.
     applyUser(null, 'anon');
     setStatus('ready');
-  }, [applyUser]);
+  }, [applyUser, exchangeUnlessSignedOut]);
 
   useEffect(() => {
     if (!SSO_ENABLED) return; // dormant: no forum identity fetch
@@ -126,6 +144,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   // Status-quiet re-verification: updates tier/user without flipping back to
   // 'loading' (so the account widget doesn't flicker on background re-checks).
   const refresh = useCallback(async () => {
+    const generation = signOutGeneration.current;
     if (isForumAutoSignInSuppressed()) {
       setSignedOut(true);
       await clearForumIdentity();
@@ -135,7 +154,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
 
     const who = await silentWhoami();
     if (who?.logged_in && who.token) {
-      const u = await exchangeToken(who.token);
+      const u = await exchangeUnlessSignedOut(who.token, generation);
       if (u) {
         applyUser(u, u.tier);
         return;
@@ -147,12 +166,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       return;
     }
     const existing = await fetchSessionIdentity();
+    if (signOutGeneration.current !== generation) return;
     if (existing?.user) {
       applyUser(existing.user, existing.tier);
     } else {
       applyUser(null, 'anon');
     }
-  }, [applyUser]);
+  }, [applyUser, exchangeUnlessSignedOut]);
 
   // Silently re-verify forum membership on an interval (and when the tab regains
   // focus, throttled), below the backend's tier re-verification window, so an
@@ -181,6 +201,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   }, [refresh]);
 
   const signOut = useCallback(async () => {
+    signOutGeneration.current += 1;
     suppressForumAutoSignIn();
     setSignedOut(true);
     await clearForumIdentity();
