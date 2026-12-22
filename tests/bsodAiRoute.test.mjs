@@ -411,6 +411,7 @@ test('a reply that tries to leak the rules is charged and struck, a glitch is re
     const leak = await ask(server, cookie, {});
     assert.equal(leak.status, 502);
     assert.equal(server.calls.refunds, 0, 'charged');
+    assert.doesNotMatch(leak.json.error, /not counted/, 'a charged question must not claim otherwise');
     assert.equal(server.strikes.check([`sess:${'a'.repeat(64)}`]).locked, false);
     await ask(server, cookie, {});
     assert.equal((await ask(server, cookie, {})).json.code, 'BSOD_AI_LOCKED', 'two leaks are four strikes');
@@ -624,5 +625,15 @@ test('streaming: checks before the model still answer as JSON, even for a stream
       assert.equal(second.json.code, 'BSOD_AI_QUOTA');
     } finally { await spent.close(); }
     assert.equal(server.calls.chat.length, 0, 'no model call for the pass or the screened question');
+  } finally { await server.close(); }
+});
+
+test('a question that names the culprit from the report reaches the model', async () => {
+  const server = await start();
+  try {
+    const { cookie } = await withPass(server);
+    const res = await ask(server, cookie, { question: 'What is nvlddmkm?', report: { ...REPORT, culprit: 'nvlddmkm.sys' } });
+    assert.equal(res.json.refused, undefined);
+    assert.equal(server.calls.chat.length, 1);
   } finally { await server.close(); }
 });

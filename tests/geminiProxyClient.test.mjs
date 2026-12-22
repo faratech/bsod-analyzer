@@ -816,3 +816,48 @@ test('names revealed only beyond the strings cap are still redacted in both fall
     assert.ok(!text.includes('jsmith'), label);
   }
 });
+
+test('two files at once share one progress card: it shows the one furthest behind', async t => {
+  installBrowserStubs(t);
+  globalThis.setTimeout = () => 0; // A progress event arms the upload's inactivity timeout, which must not fire here.
+  const uploads = [];
+  globalThis.XMLHttpRequest = class {
+    upload = {};
+    open() {}
+    setRequestHeader() {}
+    send() { uploads.push(this); }
+    abort() {}
+    progress(percent) { this.upload.onprogress({ lengthComputable: true, loaded: percent, total: 100 }); }
+    finish() {
+      this.status = 200;
+      this.responseText = JSON.stringify({ success: true, cached: true, cachedAnalysis: 'BUGCHECK_CODE: d1\nIMAGE_NAME: foo.sys', data: { uid: 'x', handle: 'h' } });
+      this.onload();
+    }
+  };
+  const { analyzeDumpFiles } = await loadProxy();
+  const answers = [];
+  globalThis.fetch = async url => (String(url).includes('generateContent') ? new Promise(resolve => answers.push(resolve)) : json(200, { success: true }));
+  const until = async (check, what) => {
+    for (let i = 0; i < 400 && !check(); i += 1) await new Promise(resolve => setImmediate(resolve));
+    assert.ok(check(), what);
+  };
+
+  const card = { stage: null, percent: null };
+  const run = analyzeDumpFiles(
+    [dumpFile({ id: 'a' }), dumpFile({ id: 'b', file: new File([new Uint8Array(5000)], 'b.dmp') })],
+    stage => { card.stage = stage; }, undefined, percent => { card.percent = percent; });
+  await until(() => uploads.length === 2, 'both upload at once');
+  uploads[0].progress(80);
+  uploads[1].progress(10);
+  assert.deepEqual(card, { stage: 'uploading', percent: 10 });
+  uploads[0].progress(90);
+  assert.equal(card.percent, 10, 'the faster upload does not take the card back');
+  uploads[0].finish();
+  await until(() => answers.length === 1, 'the first file reached the AI step');
+  assert.deepEqual(card, { stage: 'uploading', percent: 10 }, 'the second is still uploading');
+  uploads[1].finish();
+  await until(() => answers.length === 2, 'the second file reached the AI step');
+  assert.equal(card.stage, 'analyzing');
+  for (const answer of answers) answer(aiAnswer({ summary: 's', probableCause: 'p', culprit: 'foo.sys', recommendations: ['r'] }));
+  await run;
+});

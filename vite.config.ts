@@ -48,8 +48,7 @@ export default defineConfig(({ mode }) => {
         },
         // Asset optimization
         // Inline small images/fonts up to 4KB, but never inline CSS: inlining CSS
-        // as a data:text/css URL defeats the media="print" onload defer pattern and
-        // forces 'data:' into the CSP style-src.
+        // as a data:text/css URL forces 'data:' into the CSP style-src.
         assetsInlineLimit: (filePath: string) => filePath.endsWith('.css') ? false : undefined,
         cssCodeSplit: true, // Split CSS into separate chunks
         rollupOptions: {
@@ -124,15 +123,16 @@ export default defineConfig(({ mode }) => {
                 `      caches.open(CACHE_NAME)`,
                 `        .then((cache) => cache.match(event.request).catch(() => undefined))`,
                 `        .catch(() => undefined)`,
-                `        .then((hit) => hit || fetch(event.request))`,
-                `        .then((res) => {`,
-                `          if (res && res.ok && res.type === 'basic') {`,
-                `            caches.open(CACHE_NAME)`,
-                `              .then((cache) => cache.put(event.request, res.clone()))`,
-                `              .catch(() => {});`,
+                `        .then((hit) => hit || fetch(event.request).then((res) => {`,
+                `          if (res.ok && res.type === 'basic') {`,
+                `            // Clone before returning: once the page reads the body, clone() throws.`,
+                `            const copy = res.clone();`,
+                `            event.waitUntil(caches.open(CACHE_NAME)`,
+                `              .then((cache) => cache.put(event.request, copy))`,
+                `              .catch(() => {}));`,
                 `          }`,
                 `          return res;`,
-                `        })`,
+                `        }))`,
                 `    );`,
                 `    return;`,
                 `  }`,

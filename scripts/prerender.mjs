@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname } from 'path';
+import { routePreloadTags } from './routePreloads.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = path.join(__dirname, '..');
@@ -59,12 +60,27 @@ function headForRoute(appHtml, route) {
   return head;
 }
 
+const assetsDir = path.join(distDir, 'assets');
+const assets = fs.readdirSync(assetsDir);
+const sriPath = path.join(distDir, 'sri-mapping.json');
+const integrity = fs.existsSync(sriPath) ? JSON.parse(fs.readFileSync(sriPath, 'utf-8')) : {};
+
+function preloadsFor(chunkName, route) {
+  if (!chunkName) return [];
+  const tags = routePreloadTags({
+    chunkName, assets, integrity, html: indexHtml,
+    readAsset: file => fs.readFileSync(path.join(assetsDir, file), 'utf-8'),
+  });
+  if (!tags) console.warn(`[prerender] ${route}: no ${chunkName}-*.js chunk found, so nothing is preloaded.`);
+  return tags ?? [];
+}
+
 // Inject rendered app markup into the SRI'd index.html template (prerender runs
 // after generate-sri, so integrity attributes are already present and inherited).
 // A replacer FUNCTION is required: a string replacement would interpret `$&`,
 // "$`", "$'" and $<n> sequences inside appHtml as substitution patterns.
-function writePrerendered(file, appHtml, route) {
-  const head = headForRoute(appHtml, route);
+function writePrerendered(file, appHtml, route, chunkName) {
+  const head = [headForRoute(appHtml, route), ...preloadsFor(chunkName, route)].join('\n    ');
   const out = indexHtml
     .replace(/<title>[\s\S]*?<\/title>/i, '')
     .replace('</head>', () => `    ${head}\n</head>`)
@@ -88,12 +104,12 @@ console.log(`[prerender] / -> index.prerendered.html (${homeBytes} bytes; #root 
 // back to the client-rendered shell, so the build never breaks on one bad route.
 // Filenames are <route>.html; server.js scans dist/prerendered/ and serves each by route.
 const ROUTES = [
-  { path: '/about',         file: 'about.html',         marker: 'Our Mission' },
-  { path: '/documentation', file: 'documentation.html', marker: 'Getting Started' },
-  { path: '/donate',        file: 'donate.html',        marker: 'Why Donate' },
-  { path: '/analyzer',      file: 'analyzer.html',      marker: 'BSOD Dump Analyzer' },
-  { path: '/stats',         file: 'stats.html',         marker: 'Crash Statistics' },
-  { path: '/privacy',       file: 'privacy.html',       marker: 'The short version' },
+  { path: '/about',         file: 'about.html',         chunk: 'About',         marker: 'Our Mission' },
+  { path: '/documentation', file: 'documentation.html', chunk: 'Documentation', marker: 'Getting Started' },
+  { path: '/donate',        file: 'donate.html',        chunk: 'Donate',        marker: 'Why Donate' },
+  { path: '/analyzer',      file: 'analyzer.html',      chunk: 'Analyzer',      marker: 'BSOD Dump Analyzer' },
+  { path: '/stats',         file: 'stats.html',         chunk: 'Stats',         marker: 'Crash Statistics' },
+  { path: '/privacy',       file: 'privacy.html',       chunk: 'Privacy',       marker: 'The short version' },
 ];
 
 const prerenderedDir = path.join(distDir, 'prerendered');
@@ -119,7 +135,7 @@ for (const r of ROUTES) {
       skipped++;
       continue;
     }
-    const bytes = writePrerendered(path.join(prerenderedDir, r.file), html, r.path);
+    const bytes = writePrerendered(path.join(prerenderedDir, r.file), html, r.path, r.chunk);
     console.log(`[prerender] ${r.path} -> prerendered/${r.file} (${bytes} bytes; #root ${html.length} chars)`);
     ok++;
   } catch (e) {

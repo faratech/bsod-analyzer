@@ -16,7 +16,7 @@ import React, { act, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import ChunkErrorBoundary from ${file('components', 'ChunkErrorBoundary.tsx')};
 import { lazyRoute } from ${file('utils', 'chunkReload.ts')};
-export { installChunkPreloadRecovery, CHUNK_RELOAD_KEY, CHUNK_RELOAD_COUNT_KEY } from ${file('utils', 'chunkReload.ts')};
+export { installChunkPreloadRecovery, optionalImport, CHUNK_RELOAD_KEY, CHUNK_RELOAD_COUNT_KEY } from ${file('utils', 'chunkReload.ts')};
 
 // NAV sits outside the boundary, as the header and footer do in AppRouter.
 export async function mountRejectingRoute(container, error, wrap = false) {
@@ -305,4 +305,19 @@ test('vite:preloadError is left to Vite when the reload is refused, so the chunk
 test('the client entry installs the vite:preloadError recovery (issue #294)', () => {
   const entry = fs.readFileSync(path.join(root, 'index.tsx'), 'utf8');
   assert.match(entry, /installChunkPreloadRecovery\(window\)/);
+});
+
+test('an optional chunk that fails rejects without reloading the page', async () => {
+  const dispose = harness.installChunkPreloadRecovery(dom.window);
+  const event = new dom.window.Event('vite:preloadError', { cancelable: true });
+  await assert.rejects(harness.optionalImport(async () => {
+    dom.window.dispatchEvent(event);
+    throw new Error('404');
+  }), /404/);
+  assert.equal(event.defaultPrevented, false, 'Vite rethrows to the caller');
+  assert.equal(reloads, 0, 'reports on the page are not thrown away');
+
+  dom.window.dispatchEvent(new dom.window.Event('vite:preloadError', { cancelable: true }));
+  assert.equal(reloads, 1, 'route chunks still recover');
+  dispose();
 });

@@ -1,6 +1,15 @@
-import JSZip from 'jszip';
+import type JSZip from 'jszip';
 import { SECURITY_CONFIG } from '../config/security';
 import { formatBytes, isDumpFileName, validatePathEntry } from '../shared/ingestPolicy.js';
+import { optionalImport } from './chunkReload';
+
+// About 28 KB gzip that only ZIP uploads need.
+async function openZip(file: File): Promise<JSZip> {
+  const { default: Zip } = await optionalImport(() => import('jszip')).catch(() => {
+    throw new Error('The ZIP reader could not be loaded. Check your connection, or upload the .dmp file itself.');
+  });
+  return new Zip().loadAsync(file);
+}
 
 export interface ZipValidationResult {
   valid: boolean;
@@ -11,8 +20,7 @@ export interface ZipValidationResult {
 
 export async function validateZipFile(file: File): Promise<ZipValidationResult> {
   try {
-    const zip = new JSZip();
-    await zip.loadAsync(file);
+    const zip = await openZip(file);
 
     let totalExtractedSize = 0;
     let fileCount = 0;
@@ -148,8 +156,7 @@ export async function extractZipSafely(file: File): Promise<{ files: File[], err
       return { files, errors };
     }
 
-    const zip = new JSZip();
-    await zip.loadAsync(file);
+    const zip = await openZip(file);
 
     const entries: Array<[string, JSZip.JSZipObject]> = [];
     zip.forEach((relativePath, zipEntry) => {

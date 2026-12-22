@@ -41,11 +41,14 @@ export interface BsodAiAnswer {
 export class BsodAiError extends Error {
     code: string;
     retryAfterMs?: number;
-    constructor(code: string, message: string, retryAfterMs?: number) {
+    /** Turnstile's own error codes, when a security check was refused. */
+    errorCodes: string[];
+    constructor(code: string, message: string, retryAfterMs?: number, errorCodes: string[] = []) {
         super(message);
         this.name = 'BsodAiError';
         this.code = code;
         this.retryAfterMs = retryAfterMs;
+        this.errorCodes = errorCodes;
     }
 }
 
@@ -81,13 +84,14 @@ async function readEvents(response: Response, onDelta: (text: string) => void): 
     return result;
 }
 
-async function send(path: string, init: { method: string; body?: unknown; onDelta?: (text: string) => void }, retried = false): Promise<any> {
+async function send(path: string, init: { method: string; body?: unknown; onDelta?: (text: string) => void; signal?: AbortSignal }, retried = false): Promise<any> {
     let response: Response;
     try {
         response = await fetch(path, {
             method: init.method,
             headers: { 'Content-Type': 'application/json', ...dataUseHeaders() },
             credentials: 'include',
+            signal: init.signal,
             body: init.body === undefined ? undefined : JSON.stringify(init.body),
         });
     } catch {
@@ -112,7 +116,8 @@ async function send(path: string, init: { method: string; body?: unknown; onDelt
     throw new BsodAiError(
         typeof data?.code === 'string' ? data.code : `HTTP_${response.status}`,
         typeof data?.error === 'string' ? data.error : 'BSOD AI could not answer.',
-        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : undefined
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : undefined,
+        Array.isArray(data?.['error-codes']) ? data['error-codes'].filter((item: unknown) => typeof item === 'string') : []
     );
 }
 
@@ -130,11 +135,13 @@ export async function createBsodAiPass(token: string): Promise<void> {
 }
 
 // With onDelta the answer is streamed: onDelta gets each piece as it is released,
-// and the returned answer is the complete, final text.
-export async function askBsodAi(input: { question: string; history: BsodAiTurn[]; report: BsodAiReport; fileHash?: string }, onDelta?: (text: string) => void): Promise<BsodAiAnswer> {
+// and the returned answer is the complete, final text. Aborting `signal` closes
+// the connection, which makes the server stop the model.
+export async function askBsodAi(input: { question: string; history: BsodAiTurn[]; report: BsodAiReport; fileHash?: string }, onDelta?: (text: string) => void, signal?: AbortSignal): Promise<BsodAiAnswer> {
     const data = await send('/api/bsod-ai/ask', {
         method: 'POST',
         onDelta,
+        signal,
         body: {
             stream: onDelta ? true : undefined,
             question: input.question,

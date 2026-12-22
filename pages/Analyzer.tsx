@@ -9,7 +9,7 @@ import AnalysisResults from '../components/AnalysisResults';
 import AnalysisProgress from '../components/AnalysisProgress';
 import AnalysisCompletionAnnouncer from '../components/AnalysisCompletionAnnouncer';
 import { AnalyzeIcon, WandIcon } from '../components/Icons';
-import BsodAiChat from '../components/BsodAiChat';
+import BsodAiChat from '../components/LazyBsodAiChat';
 import { reactionFor } from '../utils/mascotReaction';
 import { getBsodAiStatus } from '../services/bsodAiService';
 import SEO from '../components/SEO';
@@ -167,15 +167,19 @@ const Analyzer: React.FC = () => {
     const wandRef = useRef<HTMLButtonElement>(null);
     const [wasAnalyzing, setWasAnalyzing] = useState(false);
     const analyzedBefore = useRef(0);
+    // Every file of the run, including those already finished: files leave
+    // ANALYZING one by one, and a retry can join a run in progress.
     const runIds = useRef<string[]>([]);
     if (isAnalyzing !== wasAnalyzing) {
         setWasAnalyzing(isAnalyzing);
         if (isAnalyzing) {
             analyzedBefore.current = analyzedCount;
+            runIds.current = [];
             setSummaryOpen(false);
             setAiOpen(false);
         }
-        setFinishing(!isAnalyzing && !error && analyzedCount > analyzedBefore.current);
+        // Only the run's own error: a rejected upload from before must not hide its summary.
+        setFinishing(!isAnalyzing && !analysisError && analyzedCount > analyzedBefore.current);
     }
     useEffect(() => {
         if (!finishing) return;
@@ -193,10 +197,14 @@ const Analyzer: React.FC = () => {
     const live = Boolean((isAnalyzing && progress) || finishing);
     const startTime = useRef(0);
     if (progress) startTime.current = progress.startTime;
-    const analyzing = dumpFiles.filter(df => df.status === FileStatus.ANALYZING);
-    if (analyzing.length) runIds.current = analyzing.map(df => df.id);
+    for (const df of dumpFiles) {
+        if (df.status === FileStatus.ANALYZING && !runIds.current.includes(df.id)) runIds.current.push(df.id);
+    }
     const fresh = dumpFiles.filter(df => runIds.current.includes(df.id) && df.status === FileStatus.ANALYZED);
-    const facts = summaryOpen && fresh.length === 1 ? getReportFacts(fresh[0]) : null;
+    // Removing or clearing the run's reports takes its summary with them and brings
+    // the page heading back in the same render, so it can take focus (#379).
+    const showSummary = summaryOpen && fresh.length > 0;
+    const facts = showSummary && fresh.length === 1 ? getReportFacts(fresh[0]) : null;
     const wasLive = useRef(false);
     useEffect(() => {
         if (wasLive.current && !live) {
@@ -263,7 +271,7 @@ const Analyzer: React.FC = () => {
             <StructuredData data={analyzerStructuredData} />
             <main>
                 <div className={live ? 'analyzer-live' : undefined}>
-                <section className="analyzer-hero" hidden={live || summaryOpen}>
+                <section className="analyzer-hero" hidden={live || showSummary}>
                 <div className="container">
                     <div className="analyzer-header">
                         <h1 ref={pageHeadingRef} tabIndex={-1}>BSOD Dump Analyzer</h1>
@@ -316,14 +324,14 @@ const Analyzer: React.FC = () => {
             />
             
             <div className="container">
-                {summaryOpen && !live && (
+                {showSummary && !live && (
                     <div id="analysis-summary" className="analyzer-summary" role="region" aria-label="Analysis summary">
                         <span className="progress-node" aria-hidden="true" />
                         <b>Analysis complete</b>
                         {facts?.bugcheck && <span><small>Stop code</small>{facts.bugcheck}</span>}
                         {facts?.culprit && <span><small>Likely cause</small>{facts.culprit}</span>}
                         {fresh.length > 1 && <span>{fresh.length} reports ready</span>}
-                        {aiEnabled && fresh.length > 0 && (
+                        {aiEnabled && (
                             <button ref={wandRef} className="btn btn-primary" aria-expanded={aiOpen} aria-controls="bsod-ai-chat" onClick={() => setAiOpen(open => !open)}>
                                 <WandIcon /><span style={{ marginLeft: '0.5rem' }}>Ask BSOD AI</span>
                             </button>
@@ -362,7 +370,7 @@ const Analyzer: React.FC = () => {
                 />
 
                 {/* Under the report it is about, not above it: the wand in the summary strip opens it and scrolls here. */}
-                {summaryOpen && !live && aiOpen && fresh.length > 0 && (
+                {showSummary && !live && aiOpen && (
                     <BsodAiChat files={fresh} onClose={() => { setAiOpen(false); setTimeout(() => wandRef.current?.focus(), 0); }} />
                 )}
 

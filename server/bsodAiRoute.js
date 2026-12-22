@@ -120,6 +120,12 @@ export function registerBsodAiRoutes(app, deps) {
     return res.json({ success: true, expiresInSeconds: Math.floor(passCodec.ttlMs / 1000) });
   });
 
+  // A reply that leaked the rules is charged, so it must not say otherwise.
+  const confused = (res, { charged = false } = {}) => res.status(502).json({
+    success: false, code: 'BSOD_AI_FAILED',
+    error: charged ? 'BSOD AI could not answer that. Ask it another way.' : 'BSOD AI got confused. Your question was not counted. Try again.',
+  });
+
   // ---- ask ----------------------------------------------------------------
   app.post('/api/bsod-ai/ask', sameOrigin, ...list('ask'), async (req, res) => {
     const started = now();
@@ -142,7 +148,7 @@ export function registerBsodAiRoutes(app, deps) {
     }
 
     // Screening costs nothing: no quota, no model. Offenders collect strikes.
-    const screen = screenQuestion(q.text, { hasHistory: h.turns.length > 0 });
+    const screen = screenQuestion(q.text, { hasHistory: h.turns.length > 0, caseTerms: `${r.report?.culprit || ''} ${r.report?.bugcheck || ''}` });
     if (!screen.ok) {
       const state = strikes.add(keys, screen.strikes);
       log.warn('bsod_ai.screened', { kind: screen.kind, sessionId: String(req.sessionId).slice(0, 10), questionHash: safeToken(q.text) });
@@ -232,7 +238,7 @@ export function registerBsodAiRoutes(app, deps) {
       if (!result.valid) {
         log.warn('bsod_ai.invalid_answer', { reason: 'no_topic_line', sessionId: String(req.sessionId).slice(0, 10) });
         await refund({ tight: true });
-        return res.status(502).json({ success: false, code: 'BSOD_AI_FAILED', error: 'BSOD AI got confused. Your question was not counted. Try again.' });
+        return confused(res);
       }
       if (!result.onTopic) {
         strikes.add([keys[0]], 1);
@@ -241,7 +247,7 @@ export function registerBsodAiRoutes(app, deps) {
       if (!sending && !result.answer) {
         // Nothing usable came out: a reply that was all leak, or empty.
         if (!result.leak) await refund({ tight: true });
-        return res.status(502).json({ success: false, code: 'BSOD_AI_FAILED', error: 'BSOD AI got confused. Your question was not counted. Try again.' });
+        return confused(res, { charged: result.leak });
       }
       log.info('bsod_ai.answered', {
         sessionId: String(req.sessionId).slice(0, 10), tier, verified: caseFile.verified, unsafe: result.unsafe, streamed: true,
@@ -319,7 +325,7 @@ export function registerBsodAiRoutes(app, deps) {
         // A reply that tries to leak the rules is an attack signal, not a glitch: it is charged and struck.
         if (parsed.reason === 'leak') strikes.add([keys[0]], 2);
         else await refund({ tight: true });
-        return res.status(502).json({ success: false, code: 'BSOD_AI_FAILED', error: 'BSOD AI got confused. Your question was not counted. Try again.' });
+        return confused(res, { charged: parsed.reason === 'leak' });
       }
       if (!parsed.onTopic) {
         strikes.add([keys[0]], 1);

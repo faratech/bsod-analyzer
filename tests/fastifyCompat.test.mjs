@@ -362,3 +362,67 @@ test('Fastify compat stack can force zstd regardless of Accept-Encoding', async 
     await app.fastify.close();
   }
 });
+
+test('an aborted download closes the file it was reading', { skip: process.platform !== 'linux' }, async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bsod-fastify-abort-'));
+  const big = path.join(root, 'big.js');
+  await fs.writeFile(big, Buffer.alloc(8 * 1024 * 1024, 97));
+  const app = createFastifyCompatApp();
+  app.use(staticMiddleware(root));
+  const port = await listenCompat(app);
+  const openHandles = async () => {
+    const links = await Promise.all((await fs.readdir('/proc/self/fd')).map(fd => fs.readlink(`/proc/self/fd/${fd}`).catch(() => '')));
+    return links.filter(link => link === big).length;
+  };
+  try {
+    await Promise.all(Array.from({ length: 10 }, async () => {
+      const controller = new AbortController();
+      const response = await fetch(`http://127.0.0.1:${port}/big.js`, { signal: controller.signal });
+      await response.body.getReader().read();
+      controller.abort();
+    }));
+    for (let i = 0; i < 40 && await openHandles() > 0; i += 1) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(await openHandles(), 0);
+  } finally {
+    await app.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a JSON body of null reaches the handler as an empty object (issue #178)', async () => {
+  const app = createFastifyCompatApp();
+  app.post('/api/x', jsonParser(), (req, res) => {
+    const { contents } = req.body;
+    res.status(contents ? 200 : 400).json({ code: 'INVALID_PROMPT' });
+  });
+  try {
+    const res = await app.fastify.inject({ method: 'POST', url: '/api/x', headers: { 'content-type': 'application/json' }, payload: 'null' });
+    assert.equal(res.statusCode, 400);
+  } finally {
+    await app.fastify.close();
+  }
+});
+
+test('unknown API paths get a JSON 404 before the page catch-all (issue #179)', async () => {
+  const source = await fs.readFile(new URL('../server.js', import.meta.url), 'utf8');
+  const api = source.indexOf("app.use('/api', (req, res) => {");
+  const page = source.indexOf('// Catch-all: serve React app');
+  const lastRoute = Math.max(source.lastIndexOf('\napp.get('), source.lastIndexOf('\napp.post('));
+  assert.ok(api > lastRoute && api < page, 'after every route, before the page');
+
+  // The same layering on a real app: a prefix layer added after the routes only sees what they did not match.
+  const app = createFastifyCompatApp();
+  app.get('/api/known', (_req, res) => res.json({ ok: true }));
+  app.use('/api', (_req, res) => { res.status(404).json({ code: 'NOT_FOUND' }); });
+  app.use((_req, res) => { res.status(200).send('page'); });
+  try {
+    assert.equal((await app.fastify.inject('/api/known')).json().ok, true);
+    const missing = await app.fastify.inject('/api/nope');
+    assert.equal(missing.statusCode, 404);
+    assert.equal(missing.json().code, 'NOT_FOUND');
+    assert.equal((await app.fastify.inject({ method: 'POST', url: '/api/known' })).statusCode, 404);
+    assert.equal((await app.fastify.inject('/apiary')).payload, 'page');
+  } finally {
+    await app.fastify.close();
+  }
+});
