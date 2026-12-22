@@ -1036,7 +1036,9 @@ async function generateFreeChat(request, {
     }
   }
 
-  const openAIReservation = deadline.canStart({ nonFinal: true })
+  // The chat's last leg, so it may use the final reserve: after a stalled
+  // Experiential call that reserve is all that is left.
+  const openAIReservation = deadline.canStart()
     ? await openAIFreeGate(estimate.inputTokens + estimate.outputTokens, BSOD_AI_CHAT_BUDGET_FRACTION)
     : null;
   if (openAIReservation) {
@@ -1050,8 +1052,7 @@ async function generateFreeChat(request, {
           signal: legSignal(signal),
           onDelta: stream
         }),
-        'OpenAI free request timed out',
-        { nonFinal: true }
+        'OpenAI free request timed out'
       );
       recordOpenAIFreeAttempt(response);
       return normalizeAIResponse(response, `openai:${OPENAI_FREE_MODEL}`);
@@ -4104,6 +4105,13 @@ function getSpaStatus(pathname) {
   const normalized = normalizeRoutePath(pathname);
   return KNOWN_SPA_ROUTES.has(normalized) ? 200 : 404;
 }
+
+// An unknown /api path (or a known one with the wrong method) is a client error,
+// not a page: answer JSON instead of the app shell (issue #179).
+app.use('/api', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(404).json({ success: false, code: 'NOT_FOUND', error: 'No such API endpoint.' });
+});
 
 // Catch-all: serve React app for client-side routing
 app.use((req, res) => {

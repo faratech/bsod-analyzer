@@ -61,6 +61,8 @@ export const CSP_REPORT_PATH = '/api/csp-report';
 
 const CONNECT_SOURCES =
   "'self' https://windowsforum.com https://challenges.cloudflare.com https://*.google " +
+  // GA4 sends hits to regional hosts such as region1.google-analytics.com.
+  'https://*.google-analytics.com ' +
   'https://*.google.com https://*.gstatic.com https://*.googletagmanager.com ' +
   'https://*.googlesyndication.com https://*.doubleclick.net ' +
   'https://www.googleadservices.com ' +

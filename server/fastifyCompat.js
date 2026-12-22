@@ -331,6 +331,12 @@ function parseByteLimit(limit) {
   return Math.floor(value * multiplier);
 }
 
+// A body of `null` is valid JSON but no handler can read fields from it, so it
+// counts as an empty object and fails their own validation (issue #178).
+function parseJsonText(raw) {
+  return raw.trim() ? (JSON.parse(raw) ?? {}) : {};
+}
+
 export function jsonParser(options = {}) {
   const limitBytes = parseByteLimit(options.limit);
   return async function parseJsonBody(req, _res, next) {
@@ -342,18 +348,18 @@ export function jsonParser(options = {}) {
       }
       if (Buffer.isBuffer(req.body) || req.body instanceof Uint8Array) {
         const raw = Buffer.from(req.body).toString('utf8');
-        req.body = raw.trim() ? JSON.parse(raw) : {};
+        req.body = parseJsonText(raw);
         return next();
       }
       if (typeof req.body === 'string') {
-        req.body = req.body.trim() ? JSON.parse(req.body) : {};
+        req.body = parseJsonText(req.body);
         return next();
       }
       if (req.body !== undefined && req.body !== null && typeof req.body === 'object') {
         return next();
       }
       const raw = await readRequestBody(req, limitBytes);
-      req.body = raw.trim() ? JSON.parse(raw) : {};
+      req.body = parseJsonText(raw);
       next();
     } catch (err) {
       if (err instanceof SyntaxError) err.type = 'entity.parse.failed';
@@ -492,7 +498,11 @@ export function staticMiddleware(root, options = {}) {
         return res.end();
       }
       if (req.method === 'HEAD') return res.end();
+      if (res.destroyed) return;
       const stream = fs.createReadStream(filePath);
+      // pipe() does not close its source when the client goes away, which left
+      // one open file per aborted download.
+      res.once('close', () => stream.destroy());
       stream.on('error', err => {
         // Errors after the first chunk has flushed cannot turn the response
         // into an error status anymore; appending an error body would corrupt
