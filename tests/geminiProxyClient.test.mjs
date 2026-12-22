@@ -741,26 +741,6 @@ test('non-ASCII profile names leave no fragment in the fallback prompt, text or 
 // Issue #367: both prompt builders must hand the dump's names to the text
 // redactor. Here the only profile path lies beyond the 25,000-char strings
 // cap, so the prompt text itself never reveals the name.
-test('names revealed only beyond the strings cap are still redacted in both fallback prompts (issue #367)', async t => {
-  const filler = Array.from({ length: 800 }, (_, i) => `filler string number ${i} abcdefghij\0`).join('');
-  const local = minidumpWithStack(0x40000, new Uint8Array(0x400).fill(0xcc));
-  local.set(Buffer.from('mapped by jsmith\0', 'latin1'), 0x5000);
-  local.set(Buffer.from(filler, 'latin1'), 0x6000);
-  local.set(Buffer.from('C:\\Users\\jsmith\\AppData\\x.dll\0', 'utf16le'), 0x30000);
-  const large = new Uint8Array(6 * 1024 * 1024);
-  large.set([0x50, 0x41, 0x47, 0x45]);
-  large.set(Buffer.from('mapped by jsmith\0', 'latin1'), 0x2000);
-  large.set(Buffer.from(filler, 'latin1'), 0x3000);
-  large.set(Buffer.from('C:\\Users\\jsmith\\AppData\\x.dll\0', 'utf16le'), large.length - 0x1000);
-  for (const [label, bytes, extra] of [['local analysis', local, {}], ['large-dump failover', large, { dumpType: 'kernel' }]]) {
-    const text = promptText(await localPromptFor(t, bytes, extra));
-    assert.ok(text.includes('filler string number 0'), `${label}: the strings are in the prompt`);
-    assert.ok(!text.includes('AppData\\x.dll'), `${label}: the profile path is past the strings cap`);
-    assert.ok(text.includes('mapped by <user>'), label);
-    assert.ok(!text.includes('jsmith'), label);
-  }
-});
-
 test('the fallback prompt describes bug check parameters as Microsoft documents them', async t => {
   installBrowserStubs(t);
   installUploadStub('fail');
@@ -796,4 +776,24 @@ test('the shared prompt lists the documented WHEA sources and access types', asy
   const { LOCAL_DUMP_PREFIX } = await import('../shared/promptTemplates.js');
   assert.match(LOCAL_DUMP_PREFIX, /3=NMI, 4=uncorrectable PCI Express/);
   assert.doesNotMatch(LOCAL_DUMP_PREFIX, /2 or 8: Execute/);
+});
+
+test('names revealed only beyond the strings cap are still redacted in both fallback prompts (issue #367)', async t => {
+  const filler = Array.from({ length: 800 }, (_, i) => `filler string number ${i} abcdefghij\0`).join('');
+  const local = minidumpWithStack(0x40000, new Uint8Array(0x400).fill(0xcc));
+  local.set(Buffer.from('mapped by jsmith\0', 'latin1'), 0x5000);
+  local.set(Buffer.from(filler, 'latin1'), 0x6000);
+  local.set(Buffer.from('C:\\Users\\jsmith\\AppData\\x.dll\0', 'utf16le'), 0x30000);
+  const large = new Uint8Array(6 * 1024 * 1024);
+  large.set([0x50, 0x41, 0x47, 0x45]);
+  large.set(Buffer.from('mapped by jsmith\0', 'latin1'), 0x2000);
+  large.set(Buffer.from(filler, 'latin1'), 0x3000);
+  large.set(Buffer.from('C:\\Users\\jsmith\\AppData\\x.dll\0', 'utf16le'), large.length - 0x1000);
+  for (const [label, bytes, extra] of [['local analysis', local, {}], ['large-dump failover', large, { dumpType: 'kernel' }]]) {
+    const text = promptText(await localPromptFor(t, bytes, extra));
+    assert.ok(text.includes('filler string number 0'), `${label}: the strings are in the prompt`);
+    assert.ok(!text.includes('AppData\\x.dll'), `${label}: the profile path is past the strings cap`);
+    assert.ok(text.includes('mapped by <user>'), label);
+    assert.ok(!text.includes('jsmith'), label);
+  }
 });
