@@ -506,7 +506,10 @@ function parseKeyValues(analyzeText) {
   if (typeof analyzeText !== 'string') return undefined;
   const wanted = /^(Analysis\.|Bugcheck\.|Dump\.Attributes\.|Failure\.|Stack\.Pointer$|WER\.System\.BIOSRevision$|Hypervisor\.Flags\.AnyHypervisorPresent$|Hypervisor\.RootFlags\.IsHyperV$)/;
   const entries = {};
-  const matches = [...analyzeText.matchAll(/Key\s+:\s+(.+?)\n\s+Value:\s+(.+?)(?=\n\s*\n|\n\s*Key\s+:|$)/g)];
+  // Linear time: a capture starts at a non-space character, so the whitespace
+  // before it is never split two ways, and only the first `Key :` of a line is
+  // tried. (?![\s\S]) is the end of the text; $ is a line end under the m flag.
+  const matches = [...analyzeText.matchAll(/^(?:(?!Key\s+:).)*Key\s+:\s+(\S.*)\n\s+Value:\s+(\S.*)(?=\n\s*\n|\n\s*Key\s+:|(?![\s\S]))/gm)];
   for (const match of matches) {
     const key = match[1]?.trim();
     const value = match[2]?.trim();
@@ -538,6 +541,20 @@ function parseBugCheckSection(sectionText) {
   };
 }
 
+// READ_ADDRESS / WRITE_ADDRESS. On minidumps cdb first prints what it could not
+// read, then the address alone on the last line of the block:
+//   READ_ADDRESS: fffff8008dbc54d8: Unable to get MiVisibleState
+//   Unable to get NonPagedPoolStart
+//    0000000000000010
+function extractFaultAddress(text, label) {
+  const match = label.exec(text);
+  if (!match) return undefined;
+  const [first, ...rest] = text.slice(match.index + match[0].length).split('\n').map(line => line.trim());
+  if (/^[0-9a-f`]{1,17}(?!\S)/i.test(first)) return first;
+  const end = rest.indexOf('');
+  return rest.slice(0, end < 0 ? undefined : end).filter(line => /^[0-9a-f`]{8,17}$/i.test(line)).pop();
+}
+
 function parseAnalyzeFields(analyzeText) {
   const description = parseBugCheckDescription(analyzeText);
   const code = extractField(analyzeText, /BUGCHECK_CODE:\s*([0-9a-fA-F]+)/i);
@@ -551,14 +568,15 @@ function parseAnalyzeFields(analyzeText) {
     },
     crash: {
       failureBucketId: extractField(analyzeText, /FAILURE_BUCKET_ID:\s*(.+)/i),
-      failureHash: extractField(analyzeText, /FAILURE_ID_HASH:\s*(.+)/i) || extractField(analyzeText, /Failure\.Hash\s*\n\s*Value:\s*(.+)/i),
+      failureHash: extractField(analyzeText, /FAILURE_ID_HASH:\s*(.+)/i) || extractField(analyzeText, /Failure\.Hash[^\S\n]*\n\s*Value:\s*(.+)/i),
       symbolName: extractField(analyzeText, /SYMBOL_NAME:\s*(.+)/i),
       moduleName: extractField(analyzeText, /MODULE_NAME:\s*(\S+)/i),
       imageName: extractField(analyzeText, /IMAGE_NAME:\s*(\S+)/i),
       imageVersion: extractField(analyzeText, /IMAGE_VERSION:\s*(.+)/i),
       processName: extractField(analyzeText, /PROCESS_NAME:[ \t]*(\S[^\r\n]*)/i),
       faultingThread: extractField(analyzeText, /FAULTING_THREAD:\s*(\S+)/i),
-      readAddress: extractField(analyzeText, /READ_ADDRESS:\s*(.+)/i),
+      readAddress: extractFaultAddress(analyzeText, /READ_ADDRESS:/i),
+      writeAddress: extractFaultAddress(analyzeText, /WRITE_ADDRESS:/i),
       stackCommand: extractField(analyzeText, /STACK_COMMAND:\s*(.+)/i),
       followup: extractField(analyzeText, /Followup:\s*(.+)/i)
     },
@@ -586,8 +604,9 @@ function cleanParsedStackFrame(frame) {
     frame: frame.frame,
     sp: frame.sp,
     ret_addr: frame.ret_addr,
-    symbol: compactText(symbol, 280)
-  }, ['frame', 'sp', 'ret_addr', 'symbol']);
+    symbol: compactText(symbol, 280),
+    inline: frame.inline === true ? true : undefined
+  }, ['frame', 'sp', 'ret_addr', 'symbol', 'inline']);
 }
 
 function stackModuleNames(stackFrames) {
@@ -636,7 +655,7 @@ function parseModuleDetails(lmvText, wantedNames) {
     }
     if (!active) continue;
 
-    const field = line.match(/^\s*(Image name|Image path|File version|Product version|CompanyName|ProductName|FileDescription|Timestamp):\s*(.+?)\s*$/);
+    const field = line.match(/^\s*(Image name|Image path|File version|Product version|CompanyName|ProductName|FileDescription|Timestamp):\s*(\S.*)/);
     if (field) {
       const key = field[1]
         .toLowerCase()
@@ -758,29 +777,13 @@ function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-// The server signal is authoritative where it has a value, but it is a subset
-// of the local schema (no notableModules, debuggerWarnings, blackboxes, bug
-// check description/keyValues, crash readAddress/failureHash/stackCommand...),
-// so local keys fill the gaps. Nested objects (bugcheck, crash, ...) merge one
-// level deep; arrays and scalars are taken whole from the server.
-function mergeServerSignalOverLocal(serverSignal, localSignal) {
-  const merged = { ...localSignal };
-  for (const [key, value] of Object.entries(serverSignal)) {
-    merged[key] = isPlainObject(value) && isPlainObject(localSignal[key])
-      ? { ...localSignal[key], ...value }
-      : value;
-  }
-  return merged;
-}
-
 function extractRelevantWinDbgSignal(job) {
   const result = getResultObject(job);
-  const localSignal = extractLocalWinDbgSignal(result);
 
-  // Prefer the authoritative signal computed server-side (Phase 3) when it is
-  // present and well-formed, filling in the keys it omits from the local
-  // extraction; otherwise use the local extraction alone. This keeps
-  // older/partial server builds working and tolerates malformed payloads.
+  // A well-formed server-side signal is used alone: the server builds every
+  // key the local extraction does, so a key it leaves out means it found no
+  // valid value, and the local extraction could only put a wrong one back.
+  // Results without one (older servers, malformed payloads) are extracted here.
   const serverSignal = result.ai_signal;
   if (isPlainObject(serverSignal) && serverSignal.schema === 'windbg_crash_signal_v1') {
     const cleanedServer = removeEmpty({
@@ -789,13 +792,9 @@ function extractRelevantWinDbgSignal(job) {
         ? serverSignal.stackFrames.map(cleanParsedStackFrame).filter(Boolean)
         : serverSignal.stackFrames
     }) || {};
-    if (Object.keys(cleanedServer).length > 1) {
-      return Object.keys(localSignal).length > 0
-        ? mergeServerSignalOverLocal(cleanedServer, localSignal)
-        : cleanedServer;
-    }
+    if (Object.keys(cleanedServer).length > 1) return cleanedServer;
   }
-  return localSignal;
+  return extractLocalWinDbgSignal(result);
 }
 
 function extractLocalWinDbgSignal(result) {
