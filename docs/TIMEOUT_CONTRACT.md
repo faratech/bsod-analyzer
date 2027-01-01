@@ -202,6 +202,11 @@ and upstream job, so all uids for one job share one resolution, one AI report an
 corpus row. The entry is dropped when the job ends with a degraded report (issue #256)
 or fails in a way a new submission may fix (issue #329, `isResubmittableFailure` in
 `server/externalJobs.js`): the upstream job failed for any category but `cdb` or `upload` (the
-dump itself), the status poll got a permanent 4xx, the deadline passed, the completed job had no
-analysis text, or a cache-hit job lost its cache entry. Pollers of the failed uid still get
-`failed`; the next resubmission starts a new upstream job.
+dump itself), the status poll got a permanent 4xx, the upstream was unreachable past the deadline
+(`EXTERNAL_JOB_DEADLINE_SECONDS`, 15 minutes), the completed job had no analysis text, or a
+cache-hit job lost its cache entry. Pollers of the failed uid still get `failed`; the next
+resubmission starts a new upstream job.
+
+The deadline does not end a job the upstream still reports as queued or running (issue #440): it
+answers `processing` for as long as its uid is valid (`EXTERNAL_JOB_TTL_SECONDS`, 2 hours), and the
+reuse entry lasts as long, so a resubmission on the same instance gets that job, not a second one.

@@ -618,6 +618,9 @@ const EXTERNAL_JOB_TTL_MS = readPositiveInt('EXTERNAL_JOB_TTL_SECONDS', 2 * 60 *
 const EXTERNAL_JOB_DEADLINE_SECONDS = readPositiveInt('EXTERNAL_JOB_DEADLINE_SECONDS',
   15 * 60
 );
+// A uid answers polls for as long as its result is memoized, and never for
+// less than the processing deadline (issue #136).
+const EXTERNAL_JOB_UID_LIFETIME_MS = Math.max(EXTERNAL_JOB_TTL_MS, EXTERNAL_JOB_DEADLINE_SECONDS * 1000);
 // A forum worker that loses the 202 and resubmits the same dump gets the same
 // uid back (per instance; a resubmission landing elsewhere starts another run).
 const recentExternalSubmissions = new Map(); // fileHash -> { uid, expiresAt }
@@ -702,7 +705,7 @@ const externalDumpSubmitter = createExternalWinDbgSubmitter({
 const submitExternalDump = createExternalWinDbgSubmit({
   submitter: externalDumpSubmitter,
   recent: recentExternalSubmissions,
-  ttlMs: EXTERNAL_JOB_DEADLINE_SECONDS * 1000
+  ttlMs: EXTERNAL_JOB_UID_LIFETIME_MS
 });
 
 // Resolves the upstream WinDBG job for a poll/download: from the signed handle
@@ -3584,9 +3587,7 @@ async function generateAIReportFromWinDBG(fileName, dumpType, fileSize, windbgAn
 const externalJobCodec = createExternalJobCodec({
   secret: ACTUAL_SESSION_SECRET,
   previousSecret: process.env.SESSION_SECRET_PREVIOUS,
-  // A uid answers polls for as long as its result is memoized, and never for
-  // less than the processing deadline (issue #136).
-  maxAgeMs: Math.max(EXTERNAL_JOB_TTL_MS, EXTERNAL_JOB_DEADLINE_SECONDS * 1000)
+  maxAgeMs: EXTERNAL_JOB_UID_LIFETIME_MS
 });
 const externalSubmissionReuse = createExternalSubmissionReuse({
   recent: recentExternalSubmissions,

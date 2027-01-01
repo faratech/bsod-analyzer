@@ -12,7 +12,9 @@ import { classifyWinDbgSubmitFailure, INSUFFICIENT_STORAGE_STATUS, RETRY_LATER_S
 const UID_PREFIX = 'APIv2.';
 // Names ride in the uid (a URL path segment; the router allows 1024 chars).
 const MAX_NAME_LENGTH = 120;
-const FAILED_MESSAGE = 'Analysis failed. Please ensure the uploaded file is a valid Windows crash dump.';
+const DUMP_FAILED_MESSAGE = 'Analysis failed. Please ensure the uploaded file is a valid Windows crash dump.';
+// For failures that say nothing about the file (isResubmittableFailure).
+const SERVICE_FAILED_MESSAGE = 'The analysis service could not finish this analysis. Please try again later.';
 
 // A status-poll 4xx from the upstream (other than the try-again-later ones,
 // server/windbgSubmitFailure.js) will never succeed.
@@ -173,8 +175,9 @@ const DUMP_FAILURE_CATEGORIES = new Set(['cdb', 'upload']);
 // True when a new submission of the dump may succeed where this job failed
 // (issue #329): the upstream job failed for a server-side reason (worker,
 // watchdog, timeout, storage, or no category), the status poll got a
-// permanent 4xx (the job is gone), the deadline passed, the completed job
-// carried no analysis text, or a cache-hit job's cache entry is gone.
+// permanent 4xx (the job is gone), the upstream was unreachable past the
+// deadline, the completed job carried no analysis text, or a cache-hit job's
+// cache entry is gone.
 export function isResubmittableFailure(category, detail) {
   if (category === 'upstream_failed') return !DUMP_FAILURE_CATEGORIES.has(detail);
   return true;
@@ -249,6 +252,9 @@ export function createExternalJobResolver({
   // resubmissions of the dump (issue #329). Pollers of the uid still get the
   // failure.
   onFailed = () => {},
+  // How long a job waits for an upstream or cache that does not answer and for
+  // the AI report. A job the upstream still has queued or running is not
+  // bound by it: it stays processing for as long as its uid is valid (#440).
   deadlineMs = 15 * 60 * 1000,
   resultTtlMs = 2 * 60 * 60 * 1000,
   // How often a degraded report's AI step is retried, and how long a degraded
@@ -276,14 +282,13 @@ export function createExternalJobResolver({
 
   function failed(job, category, detail) {
     logger.warn?.('analyze.failed', { uid: job.uid.slice(0, 24), category, detail });
-    if (isResubmittableFailure(category, detail)) {
-      try {
-        onFailed(job, category);
-      } catch (error) {
-        logger.warn?.('analyze.on_failed_error', { detail: error?.message || String(error) });
-      }
+    if (!isResubmittableFailure(category, detail)) return { status: 'failed', error: DUMP_FAILED_MESSAGE };
+    try {
+      onFailed(job, category);
+    } catch (error) {
+      logger.warn?.('analyze.on_failed_error', { detail: error?.message || String(error) });
     }
-    return { status: 'failed', error: FAILED_MESSAGE };
+    return { status: 'failed', error: SERVICE_FAILED_MESSAGE };
   }
 
   async function reportFrom(job, analysis, context) {
@@ -345,10 +350,7 @@ export function createExternalJobResolver({
 
     const status = mapUpstreamStatus(upstream?.status);
     if (status === 'failed') return failed(job, 'upstream_failed', upstream?.error_category || null);
-    if (status !== 'completed') {
-      if (now() - job.acceptedAt >= deadlineMs) return failed(job, 'deadline_exceeded');
-      return { status: 'processing' };
-    }
+    if (status !== 'completed') return { status: 'processing' };
 
     const analysis = extractAnalysis(upstream);
     if (!analysis?.analysisText) return failed(job, 'empty_analysis');

@@ -64,3 +64,15 @@ test('only the browser status route polls WinDBG with statusOnly (#437)', () => 
   assert.deepEqual(statusOnly(handler('/api/windbg/download')), [false]);
   assert.deepEqual(statusOnly(topLevelInit('externalJobResolver')), [false]);
 });
+
+// #440: a job may outlast the deadline, so a resubmission of its dump must be
+// handed the running job for as long as its uid answers polls.
+test('the /api/analyze reuse entry lasts as long as the job uid (#440)', () => {
+  const option = (init, name) => {
+    const prop = topLevelInit(init)?.arguments[0].properties.find(p => p.key.name === name);
+    return prop && text(prop.value);
+  };
+  const uidLifetime = option('externalJobCodec', 'maxAgeMs');
+  assert.ok(uidLifetime);
+  assert.equal(option('submitExternalDump', 'ttlMs'), uidLifetime);
+});
