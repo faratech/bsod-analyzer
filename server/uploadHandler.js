@@ -84,29 +84,45 @@ export function createUploadHandler({ limits, fileFilter, drainMs = DEFAULT_MULT
             partFields = part.fields || partFields;
             if (part.type !== 'file') continue;
             if (part.fieldname !== fieldName || file) {
+              // Drain the rejected part so the client's socket does not stall
+              // on unread bytes before the error response is delivered.
+              part.file?.resume?.();
               const err = new Error(`Unexpected file field "${part.fieldname}"`);
               err.code = 'LIMIT_UNEXPECTED_FILE';
               err.status = 400;
               throw err;
             }
 
-            const buffer = await part.toBuffer();
-            file = {
+            // Run the filter on the part's metadata BEFORE buffering it: a
+            // rejected upload must never be read into memory up to the file
+            // size limit (issue #470).
+            const candidate = {
               fieldname: part.fieldname,
               originalname: part.filename,
               encoding: part.encoding,
-              mimetype: part.mimetype,
-              buffer,
-              size: buffer.length
+              mimetype: part.mimetype
             };
-
-            await new Promise((resolve, reject) => {
-              fileFilter(req, file, (err, accepted) => {
-                if (err) return reject(err);
-                if (accepted === false) return reject(new Error('File upload rejected'));
+            let filterError = null;
+            let accepted = true;
+            await new Promise(resolve => {
+              fileFilter(req, candidate, (err, ok) => {
+                filterError = err || null;
+                accepted = ok !== false;
                 resolve();
               });
             });
+            if (filterError || !accepted) {
+              // Drain the rejected stream, then fail the request.
+              part.file?.resume?.();
+              throw filterError || new Error('File upload rejected');
+            }
+
+            const buffer = await part.toBuffer();
+            file = {
+              ...candidate,
+              buffer,
+              size: buffer.length
+            };
           }
 
           if (!file) {
