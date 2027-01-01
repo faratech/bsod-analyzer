@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { DumpFile, FileStatus } from '../types';
 import Loader from './Loader';
 import { FileIcon, ZipIcon, ChevronDownIcon, ChevronUpIcon, ClipboardIcon, DownloadIcon, ShareIcon, TwitterIcon, CheckIcon, CloseIcon } from './Icons';
@@ -47,16 +47,40 @@ const AnalysisReportCard: React.FC<AnalysisReportCardProps> = ({ dumpFile, onRet
     const [forumCopySuccess, setForumCopySuccess] = useState<boolean>(false);
     const [showCallStack, setShowCallStack] = useState<boolean>(false);
     const [showRawOutput, setShowRawOutput] = useState<boolean>(false);
+    const mountedRef = useRef(true);
+    const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const forumCopyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const displayName = dumpFile.displayName || dumpFile.file.name;
     const reportFacts = getReportFacts(dumpFile);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            if (copyTimeoutRef.current !== null) {
+                clearTimeout(copyTimeoutRef.current);
+                copyTimeoutRef.current = null;
+            }
+            if (forumCopyTimeoutRef.current !== null) {
+                clearTimeout(forumCopyTimeoutRef.current);
+                forumCopyTimeoutRef.current = null;
+            }
+        };
+    }, []);
 
     const handleCopy = () => {
         if (copySuccess || !dumpFile.report) return;
         const markdownContent = generateMarkdownReport(dumpFile);
         navigator.clipboard.writeText(markdownContent).then(() => {
+            if (!mountedRef.current) return;
             setCopySuccess(true);
-            setTimeout(() => setCopySuccess(false), 2000);
+            if (copyTimeoutRef.current !== null) clearTimeout(copyTimeoutRef.current);
+            copyTimeoutRef.current = setTimeout(() => {
+                copyTimeoutRef.current = null;
+                setCopySuccess(false);
+            }, 2000);
         }).catch(err => {
+            if (!mountedRef.current) return;
             console.error('Failed to copy text: ', err);
             alert('Failed to copy report to clipboard.');
         });
@@ -66,9 +90,15 @@ const AnalysisReportCard: React.FC<AnalysisReportCardProps> = ({ dumpFile, onRet
         if (forumCopySuccess || !dumpFile.report) return;
         const forumContent = generateForumReport(dumpFile);
         navigator.clipboard.writeText(forumContent).then(() => {
+            if (!mountedRef.current) return;
             setForumCopySuccess(true);
-            setTimeout(() => setForumCopySuccess(false), 2000);
+            if (forumCopyTimeoutRef.current !== null) clearTimeout(forumCopyTimeoutRef.current);
+            forumCopyTimeoutRef.current = setTimeout(() => {
+                forumCopyTimeoutRef.current = null;
+                setForumCopySuccess(false);
+            }, 2000);
         }).catch(err => {
+            if (!mountedRef.current) return;
             console.error('Failed to copy forum summary: ', err);
             alert('Failed to copy forum summary to clipboard.');
         });
@@ -333,7 +363,7 @@ const AnalysisReportCard: React.FC<AnalysisReportCardProps> = ({ dumpFile, onRet
                                     wordBreak: 'break-all'
                                 }}>{failureBucketId}</span>
                                 <button
-                                    onClick={() => navigator.clipboard.writeText(failureBucketId)}
+                                    onClick={() => { navigator.clipboard?.writeText(failureBucketId).catch(() => {}); }}
                                     style={{
                                         background: 'none',
                                         border: 'none',
@@ -534,7 +564,7 @@ const AnalysisReportCard: React.FC<AnalysisReportCardProps> = ({ dumpFile, onRet
                                         at {crashLocation.address}{crashLocation.offset && ` (${crashLocation.offset})`}
                                     </span>
                                     <button
-                                        onClick={() => navigator.clipboard.writeText(crashLocation.module)}
+                                        onClick={() => { navigator.clipboard?.writeText(crashLocation.module).catch(() => {}); }}
                                         style={{
                                             background: 'none',
                                             border: 'none',
@@ -815,7 +845,7 @@ const AnalysisReportCard: React.FC<AnalysisReportCardProps> = ({ dumpFile, onRet
                                                 {rawWinDbgOutput.length.toLocaleString()} characters
                                             </span>
                                             <button
-                                                onClick={() => navigator.clipboard.writeText(rawWinDbgOutput)}
+                                                onClick={() => { navigator.clipboard?.writeText(rawWinDbgOutput).catch(() => {}); }}
                                                 style={{
                                                     display: 'flex',
                                                     alignItems: 'center',

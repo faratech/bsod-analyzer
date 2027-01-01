@@ -126,8 +126,59 @@ function buildMultipartSubmitBody({ fileBuffer, fileName, priority }) {
   };
 }
 
-async function readJsonResponse(response, context) {
+const MAX_WINDBG_RESPONSE_BYTES = 24 * 1024 * 1024;
+
+async function readBoundedResponseText(response, context, maxBytes = MAX_WINDBG_RESPONSE_BYTES) {
+  const lengthHeader = response.headers?.get?.('content-length');
+  const declared = lengthHeader ? Number.parseInt(lengthHeader, 10) : NaN;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
+    const err = new Error(`${context} response exceeded ${maxBytes} bytes`);
+    err.code = 'WINDBG_UPSTREAM_RESPONSE_TOO_LARGE';
+    err.upstreamStatus = response.status;
+    throw err;
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    let text = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            const err = new Error(`${context} response exceeded ${maxBytes} bytes`);
+            err.code = 'WINDBG_UPSTREAM_RESPONSE_TOO_LARGE';
+            err.upstreamStatus = response.status;
+            throw err;
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+      return text;
+    } finally {
+      reader.releaseLock?.();
+    }
+  }
+
   const text = await response.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    const err = new Error(`${context} response exceeded ${maxBytes} bytes`);
+    err.code = 'WINDBG_UPSTREAM_RESPONSE_TOO_LARGE';
+    err.upstreamStatus = response.status;
+    throw err;
+  }
+  return text;
+}
+
+async function readJsonResponse(response, context) {
+  const text = await readBoundedResponseText(response, context);
   let body = null;
   if (text.trim()) {
     try {
@@ -218,6 +269,7 @@ async function submitWinDbgJob({
 
 function isRetryablePollError(error, signal) {
   if (signal?.aborted || error?.name === 'AbortError') return false;
+  if (error?.code === 'WINDBG_UPSTREAM_RESPONSE_TOO_LARGE') return false;
   if (error?.code === 'WINDBG_UPSTREAM_ERROR') {
     return isTransientUpstreamStatus(Number(error.upstreamStatus));
   }
@@ -380,7 +432,7 @@ const WINDBG_JOB_ERROR_MESSAGES = Object.freeze({
   storage: 'The analysis server is temporarily out of capacity. Please try again later.',
   worker: 'The analysis server hit an internal error. Please try again later.',
   timeout: 'The analysis took too long and was stopped.',
-  upload: 'The analysis server could not read the uploaded dump.',
+  upload: 'The analysis server had trouble receiving the upload. Please try again later.',
   watchdog: 'The analysis was interrupted on the server. Please try again later.'
 });
 
@@ -526,7 +578,8 @@ function parseKeyValues(analyzeText) {
 
 function parseBugCheckDescription(analyzeText) {
   if (typeof analyzeText !== 'string') return {};
-  const titleMatch = analyzeText.match(/(?:^|\n)([A-Z0-9_]+)\s+\(([0-9a-fA-F]+)\)\n([\s\S]*?)(?=\nArguments:|\nDebugging Details:|\nBUGCHECK_CODE:|$)/);
+  const normalized = analyzeText.replace(/\r\n/g, '\n');
+  const titleMatch = normalized.match(/(?:^|\n)([A-Z0-9_]+)\s+\(([0-9a-fA-F]+)\)\n([\s\S]*?)(?=\nArguments:|\nDebugging Details:|\nBUGCHECK_CODE:|$)/);
   if (!titleMatch) return {};
   return {
     name: titleMatch[1],
@@ -550,41 +603,57 @@ function parseBugCheckSection(sectionText) {
 //   READ_ADDRESS: fffff8008dbc54d8: Unable to get MiVisibleState
 //   Unable to get NonPagedPoolStart
 //    0000000000000010
+// Scans forward with indexOf('\n') instead of splitting the whole output (#466).
 function extractFaultAddress(text, label) {
+  if (typeof text !== 'string') return undefined;
   const match = label.exec(text);
   if (!match) return undefined;
-  const [first, ...rest] = text.slice(match.index + match[0].length).split('\n').map(line => line.trim());
-  if (/^[0-9a-f`]{1,17}(?!\S)/i.test(first)) return first;
-  const end = rest.indexOf('');
-  return rest.slice(0, end < 0 ? undefined : end).filter(line => /^[0-9a-f`]{8,17}$/i.test(line)).pop();
+  let pos = match.index + match[0].length;
+  let nl = text.indexOf('\n', pos);
+  const first = (nl < 0 ? text.slice(pos) : text.slice(pos, nl)).trim();
+  if (/^[0-9a-f`]{1,17}$/i.test(first)) return first;
+  if (nl < 0) return undefined;
+
+  let candidate;
+  pos = nl + 1;
+  while (pos <= text.length) {
+    nl = text.indexOf('\n', pos);
+    const line = (nl < 0 ? text.slice(pos) : text.slice(pos, nl)).trim();
+    if (!line) break;
+    if (/^[0-9a-f`]{8,17}$/i.test(line)) candidate = line;
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return candidate;
 }
 
 function parseAnalyzeFields(analyzeText) {
-  const description = parseBugCheckDescription(analyzeText);
-  const code = extractField(analyzeText, /BUGCHECK_CODE:\s*([0-9a-fA-F]+)/i);
-  const p = [1, 2, 3, 4].map(index => extractField(analyzeText, new RegExp(`BUGCHECK_P${index}:\\s*([^\\n]+)`, 'i'))).filter(Boolean);
+  const normalized = typeof analyzeText === 'string' ? analyzeText.replace(/\r\n/g, '\n') : '';
+  const description = parseBugCheckDescription(normalized);
+  const code = extractField(normalized, /BUGCHECK_CODE:\s*([0-9a-fA-F]+)/i);
+  const p = [1, 2, 3, 4].map(index => extractField(normalized, new RegExp(`BUGCHECK_P${index}:\\s*([^\\n]+)`, 'i'))).filter(Boolean);
   return {
     bugcheck: {
       ...description,
       code: description.code || normalizeBugCheckCode(code),
       parameters: p.length > 0 ? p : undefined,
-      keyValues: parseKeyValues(analyzeText)
+      keyValues: parseKeyValues(normalized)
     },
     crash: {
-      failureBucketId: extractField(analyzeText, /FAILURE_BUCKET_ID:\s*(.+)/i),
-      failureHash: extractField(analyzeText, /FAILURE_ID_HASH:\s*(.+)/i) || extractField(analyzeText, /Failure\.Hash[^\S\n]*\n\s*Value:\s*(.+)/i),
-      symbolName: extractField(analyzeText, /SYMBOL_NAME:\s*(.+)/i),
-      moduleName: extractField(analyzeText, /MODULE_NAME:\s*(\S+)/i),
-      imageName: extractField(analyzeText, /IMAGE_NAME:\s*(\S+)/i),
-      imageVersion: extractField(analyzeText, /IMAGE_VERSION:\s*(.+)/i),
-      processName: extractField(analyzeText, /PROCESS_NAME:[ \t]*(\S[^\r\n]*)/i),
-      faultingThread: extractField(analyzeText, /FAULTING_THREAD:\s*(\S+)/i),
-      readAddress: extractFaultAddress(analyzeText, /READ_ADDRESS:/i),
-      writeAddress: extractFaultAddress(analyzeText, /WRITE_ADDRESS:/i),
-      stackCommand: extractField(analyzeText, /STACK_COMMAND:\s*(.+)/i),
-      followup: extractField(analyzeText, /Followup:\s*(.+)/i)
+      failureBucketId: extractField(normalized, /FAILURE_BUCKET_ID:\s*(.+)/i),
+      failureHash: extractField(normalized, /FAILURE_ID_HASH:\s*(.+)/i) || extractField(normalized, /Failure\.Hash[^\S\n]*\n\s*Value:\s*(.+)/i),
+      symbolName: extractField(normalized, /SYMBOL_NAME:\s*(.+)/i),
+      moduleName: extractField(normalized, /MODULE_NAME:\s*(\S+)/i),
+      imageName: extractField(normalized, /IMAGE_NAME:[ \t]*(\S[^\n]*)/i),
+      imageVersion: extractField(normalized, /IMAGE_VERSION:\s*(.+)/i),
+      processName: extractField(normalized, /PROCESS_NAME:[ \t]*(\S[^\n]*)/i),
+      faultingThread: extractField(normalized, /FAULTING_THREAD:\s*(\S+)/i),
+      readAddress: extractFaultAddress(normalized, /READ_ADDRESS:/i),
+      writeAddress: extractFaultAddress(normalized, /WRITE_ADDRESS:/i),
+      stackCommand: extractField(normalized, /STACK_COMMAND:\s*(.+)/i),
+      followup: extractField(normalized, /Followup:\s*(.+)/i)
     },
-    blackboxes: extractRepeatedFields(analyzeText, /\n(BLACKBOX[A-Z0-9_]+):\s*1\b/g)
+    blackboxes: extractRepeatedFields(normalized, /\n(BLACKBOX[A-Z0-9_]+):\s*1\b/g)
   };
 }
 
@@ -708,6 +777,7 @@ function selectDebuggerWarnings(result, parsed, sections) {
   }
 
   const warningPattern = /(ERROR:|Unable to|unable to|could not|Cannot get|not supported|No export|failed|Invalid)/;
+  const benignWarningPattern = /sysinfo:\s*could not find necessary interfaces/i;
   for (const [name, value] of Object.entries(sections || {})) {
     const text = typeof value === 'string'
       ? value
@@ -715,7 +785,7 @@ function selectDebuggerWarnings(result, parsed, sections) {
     if (!text) continue;
     for (const line of text.split('\n')) {
       const trimmed = line.trim();
-      if (trimmed && warningPattern.test(trimmed)) {
+      if (trimmed && warningPattern.test(trimmed) && !benignWarningPattern.test(trimmed)) {
         warnings.add(`${name}: ${compactText(trimmed, 260)}`);
         if (warnings.size >= 25) return [...warnings];
       }
@@ -781,22 +851,113 @@ function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+const ALLOWED_SIGNAL_KEYS = Object.freeze([
+  'schema', 'execution', 'bugcheck', 'crash', 'target', 'process',
+  'stackFrames', 'registers', 'notableModules', 'threads',
+  'blackboxes', 'debuggerWarnings', 'sectionExcerpts', 'rawStdoutOmitted'
+]);
+const SUBSTANTIVE_SIGNAL_KEYS = Object.freeze([
+  'bugcheck', 'crash', 'stackFrames', 'target', 'process',
+  'notableModules', 'threads', 'registers', 'blackboxes', 'sectionExcerpts'
+]);
+const MAX_SIGNAL_JSON_BYTES = 48 * 1024;
+const SIGNAL_ARRAY_CAPS = Object.freeze({
+  stackFrames: 32,
+  notableModules: 40,
+  threads: 16,
+  blackboxes: 16,
+  debuggerWarnings: 25
+});
+
+function boundSignalValue(value, { maxString = 1200, maxArray = 40, maxKeys = 64, depth = 0 } = {}) {
+  if (depth > 6) return undefined;
+  if (typeof value === 'string') {
+    return value.length > maxString ? value.slice(0, maxString) : value;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, maxArray)
+      .map(item => boundSignalValue(item, { maxString, maxArray, maxKeys, depth: depth + 1 }))
+      .filter(item => item !== undefined);
+  }
+  if (isPlainObject(value)) {
+    const out = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(value)) {
+      if (count >= maxKeys) break;
+      const bounded = boundSignalValue(v, { maxString, maxArray, maxKeys, depth: depth + 1 });
+      if (bounded !== undefined) {
+        out[k] = bounded;
+        count += 1;
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function capSignalJsonBudget(signal, maxBytes = MAX_SIGNAL_JSON_BYTES) {
+  if (!signal || typeof signal !== 'object') return {};
+  const byteSize = obj => Buffer.byteLength(JSON.stringify(obj, null, 2), 'utf8');
+  if (byteSize(signal) <= maxBytes) return signal;
+  const out = { ...signal };
+  const trimSteps = [
+    () => { delete out.sectionExcerpts; },
+    () => { delete out.debuggerWarnings; },
+    () => { delete out.threads; },
+    () => { if (Array.isArray(out.notableModules) && out.notableModules.length > 10) out.notableModules = out.notableModules.slice(0, 10); },
+    () => { delete out.notableModules; },
+    () => { if (Array.isArray(out.stackFrames) && out.stackFrames.length > 16) out.stackFrames = out.stackFrames.slice(0, 16); },
+    () => { if (Array.isArray(out.stackFrames) && out.stackFrames.length > 8) out.stackFrames = out.stackFrames.slice(0, 8); },
+    () => { if (isPlainObject(out.bugcheck)) { out.bugcheck = { ...out.bugcheck }; delete out.bugcheck.keyValues; } },
+    () => { if (isPlainObject(out.bugcheck) && typeof out.bugcheck.description === 'string') { out.bugcheck = { ...out.bugcheck, description: out.bugcheck.description.slice(0, 400) }; } },
+    () => { delete out.blackboxes; delete out.process; }
+  ];
+  for (const step of trimSteps) {
+    if (byteSize(out) <= maxBytes) break;
+    step();
+  }
+  return removeEmpty(out) || {};
+}
+
+function hasSubstantiveSignal(signal) {
+  return SUBSTANTIVE_SIGNAL_KEYS.some(key => signal[key] !== undefined);
+}
+
 function extractRelevantWinDbgSignal(job) {
   const result = getResultObject(job);
 
   // A well-formed server-side signal is used alone: the server builds every
   // key the local extraction does, so a key it leaves out means it found no
   // valid value, and the local extraction could only put a wrong one back.
-  // Results without one (older servers, malformed payloads) are extracted here.
+  // Results without one (older servers, malformed payloads, or signals with
+  // only schema/execution/rawStdoutOmitted) fall back to local extraction
+  // (#452, #455).
   const serverSignal = result.ai_signal;
   if (isPlainObject(serverSignal) && serverSignal.schema === 'windbg_crash_signal_v1') {
-    const cleanedServer = removeEmpty({
-      ...serverSignal,
-      stackFrames: Array.isArray(serverSignal.stackFrames)
-        ? serverSignal.stackFrames.map(cleanParsedStackFrame).filter(Boolean)
-        : serverSignal.stackFrames
-    }) || {};
-    if (Object.keys(cleanedServer).length > 1) return cleanedServer;
+    const allowed = {};
+    for (const key of ALLOWED_SIGNAL_KEYS) {
+      if (!Object.hasOwn(serverSignal, key)) continue;
+      if (key === 'stackFrames' && Array.isArray(serverSignal.stackFrames)) {
+        allowed.stackFrames = serverSignal.stackFrames
+          .slice(0, SIGNAL_ARRAY_CAPS.stackFrames)
+          .map(cleanParsedStackFrame)
+          .filter(Boolean);
+      } else if (key === 'sectionExcerpts') {
+        allowed.sectionExcerpts = boundSignalValue(serverSignal.sectionExcerpts, { maxString: 2000, maxKeys: 12 });
+      } else if (Array.isArray(serverSignal[key])) {
+        allowed[key] = boundSignalValue(serverSignal[key], {
+          maxArray: SIGNAL_ARRAY_CAPS[key] ?? 32,
+          maxString: 1000
+        });
+      } else {
+        allowed[key] = boundSignalValue(serverSignal[key], { maxString: 1200 });
+      }
+    }
+    const cleanedServer = capSignalJsonBudget(removeEmpty(allowed) || {});
+    if (hasSubstantiveSignal(cleanedServer)) return cleanedServer;
   }
   return extractLocalWinDbgSignal(result);
 }
@@ -804,6 +965,7 @@ function extractRelevantWinDbgSignal(job) {
 function extractLocalWinDbgSignal(result) {
   const parsed = result.parsed && typeof result.parsed === 'object' ? result.parsed : {};
   const sections = getSectionsObject(result);
+  const pruned = result.raw_output_pruned === true;
 
   // Resolve sections by command suffix, not hardcoded index — works for the
   // kernel, user, and dotnet command chains alike (see findSection).
@@ -814,7 +976,7 @@ function extractLocalWinDbgSignal(result) {
   const irqlSection = findSection(sections, /^irql$/);
   const lmvSection = findSection(sections, /^lmv$/);
 
-  const analyzeText = analyzeSection || (typeof result.stdout === 'string' ? result.stdout : '') || '';
+  const analyzeText = analyzeSection || (!pruned && typeof result.stdout === 'string' ? result.stdout : '') || '';
   const analyzeFields = parseAnalyzeFields(analyzeText);
   const bugcheckSection = parseBugCheckSection(bugcheckSectionText);
   const stackFrames = Array.isArray(parsed.stack_frames)
@@ -847,10 +1009,10 @@ function extractLocalWinDbgSignal(result) {
       thread: compactText(threadSection, 1200),
       irql: compactText(irqlSection, 300)
     },
-    rawStdoutOmitted: typeof result.stdout === 'string' && result.stdout.length > 0 ? true : undefined
+    rawStdoutOmitted: (pruned || (typeof result.stdout === 'string' && result.stdout.length > 0)) ? true : undefined
   };
 
-  const cleaned = removeEmpty(signal) || {};
+  const cleaned = capSignalJsonBudget(removeEmpty(signal) || {});
   return Object.keys(cleaned).length > 1 ? cleaned : {};
 }
 
@@ -903,12 +1065,15 @@ function extractWinDbgAnalysisText(job) {
   }
 
   const result = coerceResultObject(raw);
+  const pruned = result.raw_output_pruned === true;
   const blocks = [];
   let stdout = '';
 
   // The server cuts the sections from stdout, so normally none is added below;
-  // they are when stdout is missing, truncated or pruned (#438).
-  if (typeof result.stdout === 'string' && result.stdout.trim()) {
+  // they are when stdout is missing, truncated or pruned (#438). When the
+  // server explicitly flagged raw_output_pruned, skip its placeholder stdout so
+  // it is never cached as raw WinDbg output (#466).
+  if (!pruned && typeof result.stdout === 'string' && result.stdout.trim()) {
     blocks.push(result.stdout);
     stdout = result.stdout.replace(/\r\n/g, '\n');
   }
@@ -934,7 +1099,7 @@ function extractWinDbgAnalysisText(job) {
   const output = blocks.filter(Boolean).join('\n\n');
   if (output) return output;
 
-  if (Object.keys(result).length > 0) {
+  if (!pruned && Object.keys(result).length > 0) {
     return JSON.stringify(result, null, 2);
   }
 

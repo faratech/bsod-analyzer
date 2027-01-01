@@ -55,6 +55,7 @@ export function createWinDbgUploadSubmitter({
   maxEntries = 500,
   maxInFlight = Infinity,
   isUnconfirmedFailure = () => false,
+  shared = null,
   now = Date.now,
   onLateResult = () => {},
   onLateError = () => {}
@@ -79,11 +80,13 @@ export function createWinDbgUploadSubmitter({
 
   function hold(uid, error) {
     if (!(holdMs > 0) || !isUnconfirmedFailure(error)) return;
+    const at = now();
     unconfirmed.delete(uid);
-    unconfirmed.set(uid, now());
+    unconfirmed.set(uid, at);
     while (unconfirmed.size > maxEntries) {
       unconfirmed.delete(unconfirmed.keys().next().value);
     }
+    shared?.set(`hold:${uid}`, at, holdMs).catch(() => {});
   }
 
   function takeAdoptable(uid) {
@@ -107,11 +110,13 @@ export function createWinDbgUploadSubmitter({
 
   function remember(uid, result) {
     if (!(retainMs > 0)) return; // the caller keeps its own reuse record
+    const at = now();
     adoptable.delete(uid);
-    adoptable.set(uid, { result, at: now() });
+    adoptable.set(uid, { result, at });
     while (adoptable.size > maxEntries) {
       adoptable.delete(adoptable.keys().next().value);
     }
+    shared?.set(`adopt:${uid}`, { result, at }, retainMs).catch(() => {});
   }
 
   // `owed` counts requests answered with the timeout that have not had the
@@ -151,13 +156,29 @@ export function createWinDbgUploadSubmitter({
   // submitted); rejects when the submit fails within the budget.
   async function submitWithinBudget(uid, startSubmit) {
     const adopted = takeAdoptable(uid);
-    if (adopted) return { outcome: 'submitted', result: adopted, reused: true };
+    if (adopted) {
+      shared?.del(`adopt:${uid}`).catch(() => {});
+      return { outcome: 'submitted', result: adopted, reused: true };
+    }
+    if (shared && retainMs > 0) {
+      const sharedAdopt = await shared.take(`adopt:${uid}`).catch(() => null);
+      if (sharedAdopt?.result && Number.isFinite(sharedAdopt.at) && now() - sharedAdopt.at <= retainMs) {
+        return { outcome: 'submitted', result: sharedAdopt.result, reused: true };
+      }
+    }
 
     let entry = inFlight.get(uid);
     const reused = Boolean(entry);
     if (entry && entry.owed > 0) entry.owed -= 1;
     if (!entry) {
       if (isHeld(uid)) return { outcome: 'unconfirmed' };
+      if (shared && holdMs > 0) {
+        const heldAt = await shared.get(`hold:${uid}`).catch(() => null);
+        if (Number.isFinite(heldAt) && now() - heldAt <= holdMs) {
+          unconfirmed.set(uid, heldAt);
+          return { outcome: 'unconfirmed' };
+        }
+      }
       if (inFlight.size >= maxInFlight) return { outcome: 'busy' };
       entry = start(uid, startSubmit);
     }
@@ -242,11 +263,13 @@ export function createExternalWinDbgSubmitter(options = {}) {
 // startSubmit resolves { uid, upstreamJobId }. Resolves the submitter's
 // outcome ({ outcome: 'submitted', result, reused } | timeout | busy |
 // unconfirmed).
-export function createExternalWinDbgSubmit({ submitter, recent, ttlMs, now = Date.now }) {
+export function createExternalWinDbgSubmit({ submitter, recent, ttlMs, now = Date.now, shared = null }) {
   return function submitExternal(fileHash, startSubmit) {
     return submitter.submitWithinBudget(fileHash, async () => {
       const result = await startSubmit();
-      recent.set(fileHash, { uid: result.uid, expiresAt: now() + ttlMs });
+      const expiresAt = now() + ttlMs;
+      recent.set(fileHash, { uid: result.uid, expiresAt });
+      shared?.set(fileHash, { uid: result.uid, expiresAt }, ttlMs).catch(() => {});
       return result;
     });
   };

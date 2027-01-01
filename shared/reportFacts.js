@@ -293,6 +293,21 @@ export function generateForumReport(dumpFile) {
   return neutralizeMarkdownLinks(neutralizeBBCodeLinks(redactPublicReportText(lines.join('\n'))));
 }
 
+function markdownFenceFor(text) {
+  let maxRun = 2;
+  for (const match of String(text || '').matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return '`'.repeat(maxRun + 1);
+}
+
+function escapeMarkdownTableCell(value) {
+  return String(value ?? '')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\|/g, '\\|')
+    .trim();
+}
+
 export function generateMarkdownReport(dumpFile) {
   const report = dumpFile?.report;
   const facts = getReportFacts(dumpFile);
@@ -328,7 +343,11 @@ export function generateMarkdownReport(dumpFile) {
   if (report.parameterAnalysis?.length) {
     lines.push('## Parameter Analysis', '', '| Parameter | Value | Decoded | Significance |', '|-----------|-------|---------|--------------|');
     report.parameterAnalysis.forEach(param => {
-      lines.push(`| ${param.parameter} | \`${param.rawValue}\` | ${param.decoded} | ${param.significance} |`);
+      const parameter = escapeMarkdownTableCell(param.parameter);
+      const rawValue = escapeMarkdownTableCell(param.rawValue).replace(/`/g, "'");
+      const decoded = escapeMarkdownTableCell(param.decoded);
+      const significance = escapeMarkdownTableCell(param.significance);
+      lines.push(`| ${parameter} | \`${rawValue}\` | ${decoded} | ${significance} |`);
     });
     lines.push('');
   }
@@ -356,16 +375,18 @@ export function generateMarkdownReport(dumpFile) {
   }
 
   if (report.callStack?.length) {
-    lines.push('## Call Stack', '', '```text');
-    report.callStack.forEach((frame, index) => {
+    const stackLines = report.callStack.map((frame, index) => {
       const symbol = frame.function ? `${frame.module}!${frame.function}${frame.offset ? `+${frame.offset}` : ''}` : frame.module;
-      lines.push(`${String(index).padStart(2, '0')} ${frame.address} ${symbol}`);
+      return `${String(index).padStart(2, '0')} ${frame.address} ${symbol}`;
     });
-    lines.push('```', '');
+    const stackFence = markdownFenceFor(stackLines.join('\n'));
+    lines.push('## Call Stack', '', `${stackFence}text`, ...stackLines, stackFence, '');
   }
 
   if (report.rawWinDbgOutput) {
-    lines.push('## Raw WinDbg Output', '', '<details>', `<summary>${report.rawWinDbgOutput.length.toLocaleString()} characters</summary>`, '', '```text', report.rawWinDbgOutput, '```', '', '</details>', '');
+    const safeRawOutput = String(report.rawWinDbgOutput).replace(/<\s*\/\s*details\b[^>]*>/gi, match => match.replace(/</g, '&lt;'));
+    const rawFence = markdownFenceFor(safeRawOutput);
+    lines.push('## Raw WinDbg Output', '', '<details>', `<summary>${report.rawWinDbgOutput.length.toLocaleString()} characters</summary>`, '', `${rawFence}text`, safeRawOutput, rawFence, '', '</details>', '');
   }
 
   if (facts.forcedCrash) lines.push(`> ${facts.forcedCrash}`, '');

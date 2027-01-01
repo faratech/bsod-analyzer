@@ -23,6 +23,11 @@ const MODULE64_PATH_OFFSET = 0x00;
 const MODULE64_BASE_OFFSET = 0x38;
 const MODULE64_SIZE_OFFSET = 0x48;
 
+// Bounds for untrusted PAGEDU64 string and module tables.
+const MIN_DATA_RVA = 0x2040;
+const MAX_STRINGS = 8192;
+const MAX_MODULES = 4096;
+
 export interface ParsedModule {
   name: string;
   base: bigint;
@@ -80,9 +85,14 @@ function parseString(view: DataView, offset: number, maxLength: number = 256): s
  */
 function parseStringsTable(view: DataView, stringsRva: number): Map<number, string> {
   const strings = new Map<number, string>();
+  if (stringsRva < MIN_DATA_RVA || stringsRva >= view.byteLength) {
+    return strings;
+  }
   let offset = stringsRva;
+  let scanned = 0;
 
-  while (offset < view.byteLength - 4) {
+  while (offset + 4 <= view.byteLength && scanned < MAX_STRINGS) {
+    scanned++;
     const length = view.getUint32(offset, true);
     if (length === 0 || length > 256) break;
 
@@ -159,36 +169,46 @@ function parseKernelDump64(buffer: ArrayBuffer): KernelDumpResult | null {
   const modulesRva = view.getUint32(dump2000Base + DUMP_0x2000_OFFSETS.LoadedModules, true);
   const stringsRva = view.getUint32(dump2000Base + DUMP_0x2000_OFFSETS.StringsRva, true);
 
-  // Parse strings table
-  const strings = parseStringsTable(view, stringsRva);
+  // Parse strings table and module list only when both RVAs lie past the 0x2000 header block
+  const hasValidRvas =
+    modulesRva >= MIN_DATA_RVA &&
+    stringsRva >= MIN_DATA_RVA &&
+    modulesRva < view.byteLength &&
+    stringsRva < view.byteLength;
+
+  const strings = hasValidRvas ? parseStringsTable(view, stringsRva) : new Map<number, string>();
 
   // Parse modules
   const modules: ParsedModule[] = [];
-  let offset = modulesRva;
+  if (hasValidRvas) {
+    let offset = modulesRva;
+    let scanned = 0;
 
-  while (offset + MODULE64_SIZE <= view.byteLength) {
-    const nameRva = view.getUint32(offset + MODULE64_PATH_OFFSET, true);
+    while (offset + MODULE64_SIZE <= view.byteLength && scanned < MAX_MODULES) {
+      scanned++;
+      const nameRva = view.getUint32(offset + MODULE64_PATH_OFFSET, true);
 
-    // Check for end of module list
-    if (nameRva === 0 || nameRva > view.byteLength) break;
+      // Check for end of module list
+      if (nameRva === 0 || nameRva > view.byteLength) break;
 
-    const baseAddr = view.getBigUint64(offset + MODULE64_BASE_OFFSET, true);
-    const size = view.getBigUint64(offset + MODULE64_SIZE_OFFSET, true);
+      const baseAddr = view.getBigUint64(offset + MODULE64_BASE_OFFSET, true);
+      const size = view.getBigUint64(offset + MODULE64_SIZE_OFFSET, true);
 
-    const fullPath = strings.get(nameRva);
-    const name = fullPath ? extractFilename(fullPath) : '';
-    // A module whose name fails the check is dropped, so it can never become
-    // the culprit either; the report then falls back to the AI's culprit.
-    if (name && isPlausibleModuleFileName(name) && baseAddr > 0n && size > 0n) {
-      modules.push({
-        name,
-        base: baseAddr,
-        size: size,
-        end: baseAddr + size,
-      });
+      const fullPath = strings.get(nameRva);
+      const name = fullPath ? extractFilename(fullPath) : '';
+      // A module whose name fails the check is dropped, so it can never become
+      // the culprit either; the report then falls back to the AI's culprit.
+      if (name && isPlausibleModuleFileName(name) && baseAddr > 0n && size > 0n) {
+        modules.push({
+          name,
+          base: baseAddr,
+          size: size,
+          end: baseAddr + size,
+        });
+      }
+
+      offset += MODULE64_SIZE;
     }
-
-    offset += MODULE64_SIZE;
   }
 
   // Find culprit module (module containing exception address)

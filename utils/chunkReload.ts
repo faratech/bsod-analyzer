@@ -89,19 +89,85 @@ export function clearChunkReloadGuard(win: Window = window): void {
   }
 }
 
-let optionalImports = 0;
+interface PendingOptionalImport {
+  matcher: RegExp | null;
+}
+
+const pendingOptionalImports = new Set<PendingOptionalImport>();
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Extract a chunk matcher from an explicit hint or `() => import('...')` source
+// (covering both source specifiers like `./BsodAiChat` and hashed build chunks
+// like `./BsodAiChat-D3x8f2A1.js`).
+function inferChunkMatcher(load: () => Promise<unknown>, hint?: string | RegExp): RegExp | null {
+  if (hint instanceof RegExp) return hint;
+  if (typeof hint === 'string' && hint.trim()) {
+    return new RegExp(escapeRegex(hint.trim()), 'i');
+  }
+  try {
+    const src = Function.prototype.toString.call(load);
+    const match = /\bimport\s*\(\s*['"`]([^'"`]+)['"`]\s*\)/.exec(src);
+    if (!match) return null;
+    const raw = match[1].split(/[\\/]/).pop() ?? '';
+    const stem = raw.replace(/\.(?:m?js|tsx?|css)$/i, '');
+    if (!stem) return null;
+    const base = stem.replace(/-[A-Za-z0-9_-]{6,}$/, '');
+    const pattern = base && base !== stem
+      ? `(?:${escapeRegex(stem)}|${escapeRegex(base)}(?:-[A-Za-z0-9_-]+)?\\.(?:m?js|css))`
+      : escapeRegex(stem);
+    return new RegExp(pattern, 'i');
+  } catch {
+    return null;
+  }
+}
+
+function preloadErrorPayloadMessage(event: Event): string | null {
+  const payload = (event as Event & { payload?: unknown }).payload;
+  if (!payload) return null;
+  if (typeof payload === 'string') return payload;
+  if (typeof payload === 'object' && 'message' in payload && typeof (payload as { message?: unknown }).message === 'string') {
+    return (payload as { message: string }).message;
+  }
+  return null;
+}
+
+function shouldSuppressPreloadError(event: Event): boolean {
+  if (pendingOptionalImports.size === 0) return false;
+
+  const message = preloadErrorPayloadMessage(event);
+  // If Vite's event names no specific asset (e.g. Safari's generic error or a
+  // synthetic test event), suppress while an optional import is in flight.
+  const mentionsSpecificAsset = message !== null && /(?:\/assets\/|[A-Za-z0-9_.-]+\.(?:m?js|css)\b)/i.test(message);
+  if (!mentionsSpecificAsset) return true;
+
+  for (const pending of pendingOptionalImports) {
+    if (pending.matcher === null || pending.matcher.test(message)) {
+      return true;
+    }
+  }
+
+  // Error names a different chunk (e.g. a concurrent route navigation): allow recovery.
+  return false;
+}
 
 /**
  * Loads a chunk the page can do without. If it fails (stale hash after a deploy,
  * no network) the import just rejects: reloading would throw away the reports
  * and files on the page, so the caller says what happened instead.
  */
-export async function optionalImport<T>(load: () => Promise<T>): Promise<T> {
-  optionalImports++;
+export async function optionalImport<T>(
+  load: () => Promise<T>,
+  chunkHint?: string | RegExp,
+): Promise<T> {
+  const entry: PendingOptionalImport = { matcher: inferChunkMatcher(load, chunkHint) };
+  pendingOptionalImports.add(entry);
   try {
     return await load();
   } finally {
-    optionalImports--;
+    pendingOptionalImports.delete(entry);
   }
 }
 
@@ -115,7 +181,7 @@ export async function optionalImport<T>(load: () => Promise<T>): Promise<T> {
  */
 export function installChunkPreloadRecovery(win: Window): () => void {
   const onPreloadError = (event: Event) => {
-    if (optionalImports > 0) return; // Vite rethrows to optionalImport's caller
+    if (shouldSuppressPreloadError(event)) return; // Vite rethrows to optionalImport's caller
     if (guardedReload(win)) event.preventDefault();
   };
   win.addEventListener('vite:preloadError', onPreloadError);

@@ -159,7 +159,8 @@ export const useFileProcessor = () => {
 
     const addFilesToState = useCallback((
         newFiles: DumpFile[],
-        existingFiles: DumpFile[]
+        existingFiles: DumpFile[],
+        options?: { suppressError?: boolean }
     ): DumpFile[] => {
         const existingSignatures = new Set(existingFiles.map(getDumpFileSignature));
         const uniqueNewFiles = newFiles.filter(df => {
@@ -177,7 +178,11 @@ export const useFileProcessor = () => {
         const room = Math.max(0, SECURITY_CONFIG.file.maxFileCount - countBatchFiles(existingFiles));
         if (uniqueNewFiles.length > room) {
             uniqueNewFiles.length = room;
-            setError(TOO_MANY_FILES_MESSAGE);
+            // Callers invoking addFilesToState inside a setState updater pass
+            // suppressError: true and report the limit error outside the updater.
+            if (!options?.suppressError) {
+                setError(TOO_MANY_FILES_MESSAGE);
+            }
         }
         return [...existingFiles, ...uniqueNewFiles];
     }, [setError]);

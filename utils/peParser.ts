@@ -63,14 +63,17 @@ export class PEParser {
      */
     public parseDriverInfo(offset: number): { version?: VersionInfo; certificate?: CertificateInfo } | null {
         try {
-            // Check DOS header
+            // Check DOS header bounds
+            if (offset < 0 || offset + 0x40 > this.buffer.byteLength) {
+                return null;
+            }
             if (this.view.getUint16(offset, true) !== 0x5A4D) { // 'MZ'
                 return null;
             }
             
             // Get PE header offset
             const peOffset = this.view.getUint32(offset + 0x3C, true);
-            if (offset + peOffset + 4 > this.buffer.byteLength) {
+            if (peOffset > this.buffer.byteLength - offset - 4) {
                 return null;
             }
             
@@ -173,17 +176,24 @@ export class PEParser {
     }
     
     private extractVersionInfo(resourceOffset: number): VersionInfo | undefined {
-        // Simplified version extraction
-        // In reality, this requires parsing the VERSION resource tree
-        
-        // Search for version patterns
+        // Validate resourceOffset before slicing the underlying ArrayBuffer
+        if (resourceOffset < 0 || resourceOffset >= this.buffer.byteLength) {
+            return undefined;
+        }
+
+        // Search for VS_VERSION_INFO followed by VS_FIXEDFILEINFO (0xFEEF04BD)
         const searchRange = Math.min(0x10000, this.buffer.byteLength - resourceOffset);
+        if (searchRange < 84) {
+            return undefined;
+        }
         const data = new Uint8Array(this.buffer, resourceOffset, searchRange);
         
-        // Look for VS_VERSION_INFO signature
-        const signature = [0x56, 0x00, 0x53, 0x00, 0x5F, 0x00, 0x56, 0x00]; // V.S._.V.
+        // UTF-16LE prefix "VS_V" of "VS_VERSION_INFO"
+        const signature = [0x56, 0x00, 0x53, 0x00, 0x5F, 0x00, 0x56, 0x00];
+        const VS_FIXEDFILEINFO_SIGNATURE = 0xFEEF04BD;
+        const VS_FIXEDFILEINFO_SIZE = 52;
         
-        for (let i = 0; i < data.length - 100; i++) {
+        for (let i = 0; i <= data.length - (32 + VS_FIXEDFILEINFO_SIZE); i++) {
             let found = true;
             for (let j = 0; j < signature.length; j++) {
                 if (data[i + j] !== signature[j]) {
@@ -193,23 +203,24 @@ export class PEParser {
             }
             
             if (found) {
-                // Found VS_VERSION_INFO
-                // Extract file version (simplified)
-                const versionOffset = i + 0x30; // Approximate offset to version data
-                if (versionOffset + 16 < data.length) {
-                    const fileVersionMS = this.view.getUint32(resourceOffset + versionOffset, true);
-                    const fileVersionLS = this.view.getUint32(resourceOffset + versionOffset + 4, true);
-                    
-                    const major = (fileVersionMS >> 16) & 0xFFFF;
-                    const minor = fileVersionMS & 0xFFFF;
-                    const build = (fileVersionLS >> 16) & 0xFFFF;
-                    const revision = fileVersionLS & 0xFFFF;
-                    
-                    return {
-                        fileVersion: `${major}.${minor}.${build}.${revision}`,
-                        productVersion: `${major}.${minor}.${build}.${revision}`,
-                        // Additional string info would require more parsing
-                    };
+                // Locate the 4-byte aligned VS_FIXEDFILEINFO structure after
+                // "VS_VERSION_INFO\0" (32 bytes) by its 0xFEEF04BD signature.
+                const fixedSearchEnd = Math.min(i + 64, data.length - VS_FIXEDFILEINFO_SIZE);
+                for (let fixedOffset = i + 32; fixedOffset <= fixedSearchEnd; fixedOffset++) {
+                    if (this.view.getUint32(resourceOffset + fixedOffset, true) === VS_FIXEDFILEINFO_SIGNATURE) {
+                        const fileVersionMS = this.view.getUint32(resourceOffset + fixedOffset + 8, true);
+                        const fileVersionLS = this.view.getUint32(resourceOffset + fixedOffset + 12, true);
+                        const productVersionMS = this.view.getUint32(resourceOffset + fixedOffset + 16, true);
+                        const productVersionLS = this.view.getUint32(resourceOffset + fixedOffset + 20, true);
+
+                        const formatVersion = (ms: number, ls: number) =>
+                            `${(ms >>> 16) & 0xFFFF}.${ms & 0xFFFF}.${(ls >>> 16) & 0xFFFF}.${ls & 0xFFFF}`;
+
+                        return {
+                            fileVersion: formatVersion(fileVersionMS, fileVersionLS),
+                            productVersion: formatVersion(productVersionMS, productVersionLS),
+                        };
+                    }
                 }
             }
         }

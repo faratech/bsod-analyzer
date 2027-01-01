@@ -14,6 +14,7 @@
 //     (parseChatAnswer).
 import crypto from 'node:crypto';
 import { createSigner } from './sessionToken.js';
+import { INVISIBLE_RE } from '../shared/promptRedaction.js';
 
 export const LIMITS = Object.freeze({
   questionMin: 2,
@@ -31,10 +32,6 @@ export const LIMITS = Object.freeze({
 
 // ---- text hygiene ---------------------------------------------------------
 
-// Control characters, zero-width and bidi marks: used to smuggle instructions
-// past keyword checks and to spoof how text reads.
-const INVISIBLE_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F­​-‏‪-‮⁠-⁤⁦-⁯﻿]/g;
-
 function clean(value) {
   return String(value ?? '').normalize('NFKC').replace(INVISIBLE_RE, '').replace(/\s+/g, ' ').trim();
 }
@@ -45,9 +42,12 @@ function cleanLines(value) {
     .replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-// Marker spoofing: the prompt fences untrusted text between << >> markers.
+// Marker spoofing: the prompt fences untrusted text between << >> markers, and
+// triple+ backticks must not break out of fenced evidence blocks (#453).
 function defang(value) {
-  return String(value).replace(/<<|>>|<\|/g, ' ');
+  return String(value)
+    .replace(/<<|>>|<\|/g, ' ')
+    .replace(/`{3,}/g, match => "'".repeat(match.length));
 }
 
 export function normalizeQuestion(raw) {
@@ -282,16 +282,34 @@ const screened = (value, max) => {
   return t && looksLikeInjection(t) ? REMOVED : t;
 };
 
+// Screen WinDbg evidence for prompt injections carried in dump strings (#453).
+// Neutralizes oversized base64-like tokens in-place without erasing legitimate
+// facts on the same line, replaces directive-injection lines with [removed],
+// and falls back to [removed] if an attack spans multiple lines.
+const LONG_B64_TOKEN = /[A-Za-z0-9+/]{80,}={0,2}/g;
+function screenEvidenceBlock(block) {
+  const screenedLines = String(block).split('\n').map(line => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    const withoutB64 = line.replace(LONG_B64_TOKEN, REMOVED);
+    return looksLikeInjection(withoutB64) ? REMOVED : withoutB64;
+  });
+  const joined = screenedLines.join('\n');
+  return looksLikeInjection(joined) ? REMOVED : joined;
+}
+
 // Server-side evidence (the WinDBG signal of the visitor's own dump) first, then
-// the report as the visitor sees it. Both are redacted and capped.
+// the report as the visitor sees it. Both are redacted, screened and capped.
 export function buildCaseFile({ signalText, report, redact = value => value } = {}) {
   const parts = [];
   const verified = typeof signalText === 'string' && signalText.trim() !== '';
   if (verified) {
     // Cap before redacting: the redaction patterns should never see an unbounded input.
-    // Normalize first (folding width tricks and dropping invisible characters), then defang, then redact.
+    // Normalize first (folding width tricks and dropping invisible characters), then defang,
+    // screen for embedded dump-string injections, then redact.
     const block = signalText.slice(0, LIMITS.caseEvidenceChars * 2).normalize('NFKC').replace(INVISIBLE_RE, '');
-    parts.push('WinDBG evidence:\n' + redact(defang(block)).slice(0, LIMITS.caseEvidenceChars));
+    const safeBlock = screenEvidenceBlock(defang(block));
+    parts.push('WinDBG evidence:\n' + redact(safeBlock).slice(0, LIMITS.caseEvidenceChars));
   }
   if (report && typeof report === 'object') {
     const lines = [];

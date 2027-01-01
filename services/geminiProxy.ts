@@ -19,7 +19,7 @@ import {
     parseWinDbgOutput
 } from '../shared/windbgReportFields.js';
 import { getLargeDumpSampleRanges, shouldUseLightweightAiFailover } from '../shared/windbgFailoverPolicy.js';
-import { redactPersonalIdentifiers, redactPersonalBytes, collectPersonalNamesFromBytes } from '../shared/promptRedaction.js';
+import { redactPersonalIdentifiers, redactPersonalBytes, collectPersonalNamesFromBytes, sanitizeWinDbgEvidence } from '../shared/promptRedaction.js';
 import { isPremiumTier, waitForTier } from './tierState';
 import { SSO_ENABLED } from './featureFlags';
 import { describeForcedCrash, describeForcedCrashParameters } from '../utils/forcedCrash';
@@ -103,6 +103,49 @@ function isTurnstileRequiredError(error: unknown): boolean {
     return error instanceof Error && /turnstile verification required/i.test(error.message);
 }
 
+const GEMINI_PROXY_REQUEST_TIMEOUT_MS = 110_000;
+
+function createProxyRequestSignal(parentSignal: AbortSignal | undefined, timeoutMs: number): {
+    signal: AbortSignal;
+    didTimeout: () => boolean;
+    cleanup: () => void;
+} {
+    if (typeof AbortSignal !== 'undefined'
+        && typeof AbortSignal.timeout === 'function'
+        && typeof AbortSignal.any === 'function') {
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
+        const signal = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal;
+        return {
+            signal,
+            didTimeout: () => timeoutSignal.aborted && !parentSignal?.aborted,
+            cleanup: () => {}
+        };
+    }
+    const controller = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => controller.abort(parentSignal?.reason);
+    if (parentSignal?.aborted) {
+        controller.abort(parentSignal.reason);
+    } else {
+        parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(Object.assign(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`), {
+            name: 'TimeoutError',
+            code: 'AI_TIMEOUT'
+        }));
+    }, timeoutMs);
+    return {
+        signal: controller.signal,
+        didTimeout: () => timedOut && !parentSignal?.aborted,
+        cleanup: () => {
+            clearTimeout(timer);
+            parentSignal?.removeEventListener('abort', onParentAbort);
+        }
+    };
+}
+
 // Create proxy object that mimics GoogleGenAI to avoid minification issues
 const createGeminiProxy = () => {
     const generateContent = async (params: GenerateContentParams): Promise<GenerateContentResponse> => {
@@ -112,6 +155,7 @@ const createGeminiProxy = () => {
         const { signal, ...body } = params;
 
         const makeRequest = async (): Promise<any> => {
+            const reqSig = createProxyRequestSignal(signal, GEMINI_PROXY_REQUEST_TIMEOUT_MS);
             try {
                 // A cancelled run must not spend an AI call (issue #235).
                 if (signal?.aborted) throw createCancelledError();
@@ -131,7 +175,7 @@ const createGeminiProxy = () => {
                     },
                     credentials: 'include', // Important: include cookies for session
                     body: requestBody,
-                    signal
+                    signal: reqSig.signal
                 });
 
                 if (!response.ok) {
@@ -168,6 +212,7 @@ const createGeminiProxy = () => {
                             // Force re-initialize session
                             const sessionSuccess = await initializeSession(true);
                             if (sessionSuccess) {
+                                reqSig.cleanup();
                                 return makeRequest();
                             } else {
                                 console.error('[GeminiProxy] Failed to reinitialize session');
@@ -193,10 +238,18 @@ const createGeminiProxy = () => {
                     });
                 }
 
-                return response.json();
+                return await response.json();
             } catch (error) {
+                if (reqSig.didTimeout() && !signal?.aborted) {
+                    throw Object.assign(
+                        new Error('The analysis service is busy or temporarily unavailable - please try again shortly'),
+                        { status: 504, code: 'AI_TIMEOUT' }
+                    );
+                }
                 console.error('[GeminiProxy] Request error:', error);
                 throw error;
+            } finally {
+                reqSig.cleanup();
             }
         };
 
@@ -627,6 +680,9 @@ function extractCrashTime(buffer: ArrayBuffer): string | null {
     return null;
 }
 
+const ASCII_DECODER = new TextDecoder('ascii');
+const UTF16LE_DECODER = new TextDecoder('utf-16le');
+
 function extractPrintableStrings(buffer: ArrayBuffer, minLength = 4): string {
     const startTime = Date.now();
     const view = new Uint8Array(buffer);
@@ -645,14 +701,14 @@ function extractPrintableStrings(buffer: ArrayBuffer, minLength = 4): string {
         } else {
             if (start !== -1) {
                 if (i - start >= minLength) {
-                    asciiChunks.push(new TextDecoder('ascii').decode(view.subarray(start, i)));
+                    asciiChunks.push(ASCII_DECODER.decode(view.subarray(start, i)));
                 }
                 start = -1;
             }
         }
     }
     if (start !== -1 && (view.length - start) >= minLength) {
-        asciiChunks.push(new TextDecoder('ascii').decode(view.subarray(start, view.length)));
+        asciiChunks.push(ASCII_DECODER.decode(view.subarray(start, view.length)));
     }
 
     // 2. UTF-16LE extraction using low/high byte checks
@@ -671,14 +727,14 @@ function extractPrintableStrings(buffer: ArrayBuffer, minLength = 4): string {
         } else {
             if (u16Start !== -1) {
                 if (i - u16Start >= minLength) {
-                    utf16Chunks.push(new TextDecoder('utf-16le').decode(view.subarray(u16Start * 2, i * 2)));
+                    utf16Chunks.push(UTF16LE_DECODER.decode(view.subarray(u16Start * 2, i * 2)));
                 }
                 u16Start = -1;
             }
         }
     }
     if (u16Start !== -1 && (u16Len - u16Start) >= minLength) {
-        utf16Chunks.push(new TextDecoder('utf-16le').decode(view.subarray(u16Start * 2, u16Len * 2)));
+        utf16Chunks.push(UTF16LE_DECODER.decode(view.subarray(u16Start * 2, u16Len * 2)));
     }
 
     return [...asciiChunks, ...utf16Chunks].join('\n');
@@ -1012,12 +1068,13 @@ async function generateReportFromWinDBG(
     const structuredSignal = typeof options.analysisSignalText === 'string'
         ? options.analysisSignalText.trim()
         : '';
-    const analysisForPrompt = structuredSignal || extractCrashSignal(windbgAnalysis);
+    const analysisForPrompt = sanitizeWinDbgEvidence(structuredSignal || extractCrashSignal(windbgAnalysis));
     const promptSource = structuredSignal ? 'structured JSON' : 'raw excerpt';
     console.log(`[Analyzer] WinDBG AI evidence (${promptSource}): ${windbgAnalysis.length} -> ${analysisForPrompt.length} chars`);
 
     // Invariant WinDBG instructions live in WINDBG_PREFIX (shared, cache-stable);
-    // only the per-dump file info + relevant WinDBG evidence goes in the tail.
+    // only the per-dump file info + sanitized/redacted WinDBG evidence goes in
+    // the tail (#453).
     const evidence = `**File Information:**
 - Filename: ${fileName}
 - Dump Type: ${dumpType}
@@ -1697,7 +1754,7 @@ ${adjustedHexDump}
                 const legitimateModules = structuredInfo.moduleList.filter(m => isLegitimateModuleName(m.name));
                 const moduleCount = Math.min(
                     legitimateModules.length,
-                    Math.floor((remainingTokens - currentTokens) * 0.05 * 4 / 100)
+                    Math.floor(Math.max(0, TARGET_TOKENS - currentTokens) * 0.05 * 4 / 100)
                 );
                 if (moduleCount > 0) {
                     const moduleSection = `\n\n**Module List from Dump (${moduleCount} of ${legitimateModules.length}):**
@@ -1756,7 +1813,7 @@ ${adjustedStrings}
                 .filter(k => k !== 'essential')
                 .sort((a, b) => {
                     const priorities: { [key: string]: number } = {
-                        bugcheck: 1, windows: 1, time: 1,
+                        bugcheck: 1, verified_culprit: 1, windows: 1, time: 1,
 	                        structured: 2, stack: 3, hexdump: 4,
 	                        stackmem: 5, threads: 6, modules: 7, outdatedDrivers: 7, strings: 8
                     };

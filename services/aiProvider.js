@@ -892,8 +892,8 @@ export async function generateExperientialContent(request, {
       let errorPayload = null;
       try { errorPayload = await response.clone().json(); } catch { /* bounded text below */ }
       const message = errorPayload?.error?.message || errorPayload?.message || `Experiential request failed with HTTP ${response.status}`;
-      const signal = `${errorPayload?.error?.code || ''} ${errorPayload?.error?.type || ''} ${message}`;
-      if (response.status === 429 && !EXPERIENTIAL_QUOTA_SIGNAL.test(signal)) {
+      const errorText = `${errorPayload?.error?.code || ''} ${errorPayload?.error?.type || ''} ${message}`;
+      if (response.status === 429 && !EXPERIENTIAL_QUOTA_SIGNAL.test(errorText)) {
         const delayMs = retryDelayMs(response, attempt, maxRetries);
         if (delayMs !== null) {
           await sleepImpl(delayMs, signal);

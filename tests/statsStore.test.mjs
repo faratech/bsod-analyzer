@@ -112,13 +112,22 @@ test('concurrent rebuilds share one source query', async () => {
   assert.equal(source.calls.length, 1);
 });
 
-test('a failed rebuild keeps serving the last good snapshot', async () => {
+test('a failed rebuild keeps serving the last good snapshot and honors the failure cooldown (#467)', async () => {
+  let clock = 1_000_000;
   const source = fakeSource([new Error('BigQuery down'), { live: liveRaw(), baseline: null }, new Error('BigQuery down')]);
-  const store = createStatsStore({ source, snapshotTtlSeconds: 0 });
+  const store = createStatsStore({ source, snapshotTtlSeconds: 0, now: () => clock });
   assert.equal(await store.buildSnapshot(), null);
+  // Cooldown prevents immediate retry storm.
+  assert.equal(await store.buildSnapshot(), null);
+  assert.equal(source.calls.length, 1);
+
+  clock += 31_000;
   const good = await store.buildSnapshot();
   assert.equal(good.totals.analyses, 2);
   assert.equal(await store.buildSnapshot(), good);
+  // Second failure also cools down while serving `good`.
+  assert.equal(await store.buildSnapshot(), good);
+  assert.equal(source.calls.length, 3);
 });
 
 test('the pre-cutover baseline is folded into the live aggregates', async () => {

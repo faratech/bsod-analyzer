@@ -51,6 +51,17 @@ function createFakeUpstash(clock) {
   return {
     values,
     calls,
+    async get(key) {
+      return live(key)?.n ?? null;
+    },
+    async set(key, value, options = {}) {
+      const ex = options.ex ? options.ex * 1000 : null;
+      values.set(key, { n: value, expiresAt: ex ? clock.now + ex : null });
+      return 'OK';
+    },
+    async del(key) {
+      return values.delete(key) ? 1 : 0;
+    },
     async eval(script, keys, args) {
       calls.push(keys);
       const a = args.map(Number);
@@ -62,12 +73,13 @@ function createFakeUpstash(clock) {
           const opening = !live(req);
           incrby(req, a[0]);
           incrby(tok, a[1]);
-          for (const key of [req, tok]) if (ttlSeconds(key) < 1) expireMs(key, a[4] * 1000);
+          for (const key of [req, tok]) if (ttlMs(key) < 0) expireMs(key, a[4] * 1000);
           if (opening || !live(win)) {
             if (opening) values.delete(ref);
             values.set(win, { n: args[5], expiresAt: null });
           }
-          expireMs(win, ttlMs(req));
+          const reqPttl = ttlMs(req);
+          expireMs(win, reqPttl > 0 ? reqPttl : a[4] * 1000);
           return [1, 0, get(req), get(tok), ttlSeconds(req), live(win).n];
         }
         case QUOTA_ADJUST_SCRIPT: {
@@ -86,7 +98,7 @@ function createFakeUpstash(clock) {
           if (get(req) > 0) incrby(req, -Math.min(get(req), a[0]));
           if (get(tok) > 0) incrby(tok, -Math.min(get(tok), a[1]));
           const left = ttlMs(win);
-          for (const key of [req, tok, ref]) if (ttlSeconds(key) < 1) expireMs(key, left > 0 ? left : a[3] * 1000);
+          for (const key of [req, tok, ref]) if (ttlMs(key) < 0) expireMs(key, left > 0 ? left : a[3] * 1000);
           return [1, refunded + 1];
         }
         case RATE_LIMIT_SCRIPT: {
@@ -398,4 +410,43 @@ test('shared limiters run only after authentication, with session-scoped twins f
       assert.ok(at > authAt, `${path} must run ${limiter} after ${auth} (issues #134/#135)`);
     }
   }
+});
+
+test('quota Lua scripts use PTTL < 0 and guard PEXPIRE with pttl > 0 (#460)', () => {
+  for (const [name, script] of [['reserve', QUOTA_RESERVE_SCRIPT], ['refund', QUOTA_REFUND_SCRIPT]]) {
+    assert.doesNotMatch(script, /redis\.call\('TTL'[^)]*\)\s*<\s*1/, `${name} script must not use coarse TTL < 1`);
+    assert.match(script, /redis\.call\('PTTL'[^)]*\)\s*<\s*0/, `${name} script checks PTTL < 0`);
+    assert.match(script, /if (?:pttl|left) > 0 then[\s\S]*PEXPIRE/, `${name} script guards PEXPIRE`);
+  }
+});
+
+test('quotaLedger.refund scales refundCap per scope proportionally to requestLimit (#465)', async () => {
+  for (const sharedBackend of [true, false]) {
+    const { a } = instancePair({ shared: sharedBackend });
+    // Session scope has limit 4, shared NAT IP scope has 3x limit (12).
+    const r1 = await a.ledger.reserve([scope('sess:s1', 4, 10_000), scope('ip:nat', 12, 30_000)], { ...QUOTA, tokenCost: 100 });
+    const r2 = await a.ledger.reserve([scope('sess:s2', 4, 10_000), scope('ip:nat', 12, 30_000)], { ...QUOTA, tokenCost: 100 });
+    const r3 = await a.ledger.reserve([scope('sess:s3', 4, 10_000), scope('ip:nat', 12, 30_000)], { ...QUOTA, tokenCost: 100 });
+    const refundOpts = { requestCost: 1, tokenCost: 100, refundCap: 1, baseRequestLimit: 4, windowSeconds: 3600 };
+    // Each distinct session gets 1 refund, and the shared IP scope gets 3x (cap=3) instead of capping at 1!
+    assert.equal((await a.ledger.refund(r1, refundOpts)).refunded, true, `shared=${sharedBackend} s1`);
+    assert.equal((await a.ledger.refund(r2, refundOpts)).refunded, true, `shared=${sharedBackend} s2`);
+    assert.equal((await a.ledger.refund(r3, refundOpts)).refunded, true, `shared=${sharedBackend} s3`);
+    const snap = await a.ledger.reserve([scope('ip:nat', 12, 30_000)], { ...QUOTA, requestCost: 0, tokenCost: 0 });
+    assert.equal(snap.requests, 0, `shared=${sharedBackend}: all 3 IP-scope requests refunded`);
+  }
+});
+
+test('kvStore shares JSON entries across instances and fails open when unconfigured (#454)', async () => {
+  const { a, b } = instancePair();
+  const kvA = a.store.kvStore('test-ns');
+  const kvB = b.store.kvStore('test-ns');
+  assert.equal(await kvA.set('k1', { uid: 'u1', count: 2 }, 30_000), true);
+  assert.deepEqual(await kvB.get('k1'), { uid: 'u1', count: 2 });
+  assert.deepEqual(await kvB.take('k1'), { uid: 'u1', count: 2 });
+  assert.equal(await kvA.get('k1'), null);
+
+  const disabled = createSharedCounterStore({ client: null }).kvStore('test-ns');
+  assert.equal(await disabled.set('k1', { ok: true }, 30_000), false);
+  assert.equal(await disabled.get('k1'), null);
 });

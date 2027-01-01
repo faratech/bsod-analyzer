@@ -44,6 +44,26 @@ export const REDACTED_USER = '<user>';
 export const REDACTED_HOST = '<host>';
 export const REDACTED_EMAIL = '<email>';
 
+// Control characters (excluding \t, \n, \r), C1 controls, soft hyphen,
+// zero-width and bidi override/isolate marks used to spoof text or smuggle
+// instructions past checks (#453).
+export const INVISIBLE_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+
+/**
+ * Strip invisible/bidi characters, defang triple+ backtick fences (preserving
+ * single backticks inside 64-bit WinDbg addresses), and redact personal
+ * identifiers before WinDbg evidence is placed inside an AI prompt (#453).
+ * @param {string} text
+ * @returns {string}
+ */
+export function sanitizeWinDbgEvidence(text) {
+  if (typeof text !== 'string' || text.length === 0) return '';
+  const cleaned = text
+    .replace(INVISIBLE_RE, '')
+    .replace(/`{3,}/g, match => "'".repeat(match.length));
+  return redactPersonalIdentifiers(cleaned);
+}
+
 // Characters Windows forbids in a path segment, plus control characters.
 // '<' and '>' are excluded, so an already-redacted "<user>" never re-matches.
 const SEGMENT_FORBIDDEN = '\\\\/:*?"<>|\\x00-\\x1f';

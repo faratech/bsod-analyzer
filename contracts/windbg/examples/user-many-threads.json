@@ -74,6 +74,15 @@
         "symbol": "ntdll!_RtlUserThreadStart+0x1b"
       }
     ],
+    "registers": {
+      "eip": "773793cc",
+      "esp": "03acebcc",
+      "ebp": "03acebd8",
+      "eax": "00000000",
+      "ebx": "000002ec",
+      "ecx": "00000000",
+      "edx": "00000000"
+    },
     "threads": [
       {
         "index": 16,

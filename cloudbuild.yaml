@@ -81,7 +81,7 @@ steps:
           --use-http2 \
           --max-instances "${_MAX_INSTANCES}" \
           --session-affinity \
-          --concurrency 2 \
+          --concurrency 20 \
           --min-instances 1 \
           --memory 1Gi \
           --no-cpu-throttling \

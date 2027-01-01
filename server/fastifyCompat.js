@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import fs from 'fs';
 import path from 'path';
-import { maybeCompressPayload } from './rawCompression.js';
+import { maybeCompressPayloadAsync, selectCompression } from './rawCompression.js';
 import { requestTargetPath } from './requestPath.js';
 
 const ASSET_EXT_RE = /\.(js|css|woff2|woff|ttf|otf|eot|png|jpg|jpeg|webp|svg|ico|json|xml|txt|webmanifest)$/i;
@@ -72,13 +72,26 @@ function patchResponse(res, req, options = {}) {
   Object.defineProperty(res, '__bsodCompatPatched', { value: true });
 
   function endPayload(payload) {
-    const body = maybeCompressPayload({
+    if (!selectCompression({ req, res, payload, options: options.compression })) {
+      res.end(payload);
+      return;
+    }
+    res.__bsodPendingEnd = true;
+    maybeCompressPayloadAsync({
       req,
       res,
       payload,
       options: options.compression
-    });
-    res.end(body);
+    }).then(
+      body => {
+        res.__bsodPendingEnd = false;
+        if (!res.writableEnded && !res.destroyed) res.end(body);
+      },
+      () => {
+        res.__bsodPendingEnd = false;
+        if (!res.writableEnded && !res.destroyed) res.end(payload);
+      }
+    );
   }
 
   res.status = function status(code) {
@@ -174,6 +187,10 @@ function patchRequest(rawReq, request) {
 }
 
 function isEnded(res) {
+  return res.writableEnded || res.destroyed || Boolean(res.__bsodPendingEnd);
+}
+
+function isFinalized(res) {
   return res.writableEnded || res.destroyed;
 }
 
@@ -234,7 +251,7 @@ function createRunner({ middlewares, errorMiddlewares, compression }) {
               // onRequestSettled callbacks run. One still writing waits for
               // the response to finish.
               if (settled) return;
-              if (handler.length >= 4 && !isEnded(res)) {
+              if ((handler.length >= 4 && !isEnded(res)) || (res.__bsodPendingEnd && !isFinalized(res))) {
                 res.once('finish', resolve);
                 res.once('close', resolve);
                 return;
@@ -275,7 +292,7 @@ function createRunner({ middlewares, errorMiddlewares, compression }) {
             // Once next() ran, the rest of the chain resolves this layer, so the
             // stack only settles when the downstream handler has finished.
             if (advanced) return;
-            if (layer.fn.length >= 3 && !isEnded(res)) {
+            if ((layer.fn.length >= 3 && !isEnded(res)) || (res.__bsodPendingEnd && !isFinalized(res))) {
               res.once('finish', resolve);
               res.once('close', resolve);
               return;
@@ -296,28 +313,60 @@ function readRequestBody(req, limitBytes) {
   if (req.body !== undefined && req.body !== null && typeof req.body !== 'object') {
     return Promise.resolve(req.body);
   }
+  const contentLength = Number.parseInt(req.headers?.['content-length'], 10);
+  if (Number.isFinite(contentLength) && contentLength > limitBytes) {
+    const err = new Error('request entity too large');
+    err.type = 'entity.too.large';
+    err.status = 413;
+    req.resume?.();
+    return Promise.reject(err);
+  }
+  const maxDrainBytes = limitBytes + Math.min(limitBytes, 1024 * 1024);
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     let done = false;
     req.on('data', chunk => {
       size += chunk.length;
-      if (size > limitBytes && !done) {
-        done = true;
-        chunks.length = 0; // release buffered bytes; stop accumulating
-        const err = new Error('request entity too large');
-        err.type = 'entity.too.large';
-        err.status = 413;
-        // Drain the remainder instead of destroying the socket so the error
-        // middleware can deliver a structured 413 response.
-        req.resume();
-        reject(err);
+      if (size > limitBytes) {
+        if (!done) {
+          done = true;
+          chunks.length = 0; // release buffered bytes; stop accumulating
+          const err = new Error('request entity too large');
+          err.type = 'entity.too.large';
+          err.status = 413;
+          // Drain a bounded remainder so error middleware can deliver a clean
+          // 413 response; destroy if the peer keeps streaming far past the cap.
+          req.resume();
+          reject(err);
+        }
+        if (size > maxDrainBytes) {
+          req.destroy?.();
+        }
         return;
       }
       if (!done) chunks.push(chunk);
     });
-    req.on('end', () => { if (!done) resolve(Buffer.concat(chunks).toString('utf8')); });
-    req.on('error', err => { if (!done) reject(err); });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', err => {
+      if (done) return;
+      done = true;
+      chunks.length = 0;
+      reject(err);
+    });
+    req.on('close', () => {
+      if (done || req.complete || req.readableEnded) return;
+      done = true;
+      chunks.length = 0;
+      const err = new Error('request aborted');
+      err.type = 'request.aborted';
+      err.status = 400;
+      reject(err);
+    });
   });
 }
 
@@ -458,6 +507,43 @@ export function staticNotModified(headers, etag, mtimeMs) {
   return Math.floor(Number(mtimeMs) / 1000) * 1000 <= since;
 }
 
+function indexStaticRoot(base, skipExtensions) {
+  if (!fs.existsSync(base)) return null;
+  const index = new Map();
+  function walk(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        if (skipExtensions.has(path.extname(fullPath).toLowerCase())) continue;
+        let stat;
+        try {
+          stat = fs.statSync(fullPath);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile()) continue;
+        const relUrl = '/' + path.relative(base, fullPath).split(path.sep).join('/');
+        index.set(relUrl, {
+          filePath: fullPath,
+          stat,
+          etag: `W/"${stat.size.toString(16)}-${Number(stat.mtimeMs).toString(16)}"`,
+          lastModified: stat.mtime.toUTCString()
+        });
+      }
+    }
+  }
+  walk(base);
+  return index;
+}
+
 export function staticMiddleware(root, options = {}) {
   const base = path.resolve(root);
   const maxAge = options.maxAge === '1y' ? 31536000 : Number.parseInt(options.maxAge || '0', 10) || 0;
@@ -465,12 +551,53 @@ export function staticMiddleware(root, options = {}) {
   // Extensions never served from this root (checked on the resolved file, so
   // %2F/%2E-encoded and upper-case forms are covered too).
   const skipExtensions = new Set((options.skipExtensions || []).map(ext => String(ext).toLowerCase()));
+  // Optional immutable startup index (used in production for dist/) so
+  // non-static routes and static hits avoid per-request fs.stat calls (#449).
+  const fileIndex = options.preload === true ? indexStaticRoot(base, skipExtensions) : null;
+
+  function serveEntry(req, res, next, filePath, stat, etag, lastModified) {
+    if (setHeaders) setHeaders(res, filePath, stat);
+    if (!res.getHeader('Cache-Control') && maxAge > 0) {
+      res.setHeader('Cache-Control', `public, max-age=${maxAge}`);
+    }
+    res.setHeader('Last-Modified', lastModified);
+    res.setHeader('ETag', etag);
+    // Byte ranges are not served (issue #356); say so instead of silently
+    // answering a Range request with the whole file.
+    res.setHeader('Accept-Ranges', 'none');
+    if (staticNotModified(req.headers, etag, stat.mtimeMs)) {
+      // Same validators and Cache-Control/Vary as the 200; no body. Static
+      // files are streamed past the compression hook, so the 304 carries no
+      // Content-Encoding either.
+      res.statusCode = 304;
+      return res.end();
+    }
+    if (req.method === 'HEAD') return res.end();
+    if (res.destroyed) return;
+    const stream = fs.createReadStream(filePath);
+    // pipe() does not close its source when the client goes away, which left
+    // one open file per aborted download.
+    res.once('close', () => stream.destroy());
+    stream.on('error', err => {
+      // Errors after the first chunk has flushed cannot turn the response
+      // into an error status anymore; appending an error body would corrupt
+      // the asset. Destroy the socket instead.
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      next(err);
+    });
+    stream.pipe(res);
+  }
 
   return function serveStatic(req, res, next) {
     if (!['GET', 'HEAD'].includes(req.method)) return next();
+    const rawPath = req.path || getPathname(req);
+    if (rawPath === '/api' || rawPath.startsWith('/api/') || rawPath === '/health') return next();
     let pathname;
     try {
-      pathname = decodeURIComponent(req.path || getPathname(req));
+      pathname = decodeURIComponent(rawPath);
     } catch {
       return next();
     }
@@ -478,42 +605,17 @@ export function staticMiddleware(root, options = {}) {
     if (!filePath.startsWith(`${base}${path.sep}`) && filePath !== base) return next();
     if (skipExtensions.has(path.extname(filePath).toLowerCase())) return next();
 
+    if (fileIndex !== null) {
+      const relUrl = '/' + path.relative(base, filePath).split(path.sep).join('/');
+      const entry = fileIndex.get(relUrl);
+      if (!entry) return next();
+      return serveEntry(req, res, next, entry.filePath, entry.stat, entry.etag, entry.lastModified);
+    }
+
     fs.stat(filePath, (statErr, stat) => {
       if (statErr || !stat.isFile()) return next();
-      if (setHeaders) setHeaders(res, filePath, stat);
-      if (!res.getHeader('Cache-Control') && maxAge > 0) {
-        res.setHeader('Cache-Control', `public, max-age=${maxAge}`);
-      }
       const etag = `W/"${stat.size.toString(16)}-${Number(stat.mtimeMs).toString(16)}"`;
-      res.setHeader('Last-Modified', stat.mtime.toUTCString());
-      res.setHeader('ETag', etag);
-      // Byte ranges are not served (issue #356); say so instead of silently
-      // answering a Range request with the whole file.
-      res.setHeader('Accept-Ranges', 'none');
-      if (staticNotModified(req.headers, etag, stat.mtimeMs)) {
-        // Same validators and Cache-Control/Vary as the 200; no body. Static
-        // files are streamed past the compression hook, so the 304 carries no
-        // Content-Encoding either.
-        res.statusCode = 304;
-        return res.end();
-      }
-      if (req.method === 'HEAD') return res.end();
-      if (res.destroyed) return;
-      const stream = fs.createReadStream(filePath);
-      // pipe() does not close its source when the client goes away, which left
-      // one open file per aborted download.
-      res.once('close', () => stream.destroy());
-      stream.on('error', err => {
-        // Errors after the first chunk has flushed cannot turn the response
-        // into an error status anymore; appending an error body would corrupt
-        // the asset. Destroy the socket instead.
-        if (res.headersSent) {
-          res.destroy();
-          return;
-        }
-        next(err);
-      });
-      stream.pipe(res);
+      serveEntry(req, res, next, filePath, stat, etag, stat.mtime.toUTCString());
     });
   };
 }
@@ -564,7 +666,7 @@ export function createFastifyCompatApp(options = {}) {
         getHeader: name => reply.getHeader(name),
         setHeader: (name, value) => reply.header(name, value)
       };
-      return maybeCompressPayload({
+      return maybeCompressPayloadAsync({
         req: request.raw,
         res,
         payload,

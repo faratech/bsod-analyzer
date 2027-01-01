@@ -9,6 +9,21 @@ interface BugCheckValidation {
   validate: (params: bigint[]) => { valid: boolean; errors: string[] };
 }
 
+// Normalize a 32-bit exception/NTSTATUS code that may have been sign-extended
+// to 64 bits on x64 (e.g., 0xFFFFFFFFC0000005n -> 0xC0000005n).
+function normalizeExceptionCode(code: bigint): bigint | null {
+  if (code < 0n) return null;
+  const upper = code >> 32n;
+  if (upper !== 0n && upper !== 0xFFFFFFFFn) {
+    return null;
+  }
+  const low = code & 0xFFFFFFFFn;
+  if (upper === 0xFFFFFFFFn && (low & 0x80000000n) === 0n) {
+    return null;
+  }
+  return low;
+}
+
 // Common parameter validators
 const validators = {
   isValidAddress: (addr: bigint): boolean => {
@@ -18,11 +33,14 @@ const validators = {
   },
   
   isValidExceptionCode: (code: bigint): boolean => {
+    const normalized = normalizeExceptionCode(code);
+    if (normalized === null) return false;
     const knownCodes = [
       0xC0000005n, // ACCESS_VIOLATION
       0xC00000FDn, // STACK_OVERFLOW
       0xC0000094n, // DIVIDE_BY_ZERO
       0xC0000096n, // PRIVILEGED_INSTRUCTION
+      0x80000002n, // DATATYPE_MISALIGNMENT
       0x80000003n, // BREAKPOINT
       0x80000004n, // SINGLE_STEP
       0xC000001Dn, // ILLEGAL_INSTRUCTION
@@ -30,7 +48,7 @@ const validators = {
       0xC00000E1n, // STATUS_VIRUS_INFECTED
       0xC0000420n, // STATUS_ASSERTION_FAILURE
     ];
-    return knownCodes.includes(code);
+    return knownCodes.includes(normalized);
   },
   
   isValidIrql: (irql: bigint): boolean => {
@@ -89,6 +107,7 @@ const BUG_CHECK_VALIDATIONS: Map<number, BugCheckValidation> = new Map([
     ],
     validate: (params) => {
       const errors: string[] = [];
+      const normalizedCode = normalizeExceptionCode(params[0]);
       
       if (!validators.isValidExceptionCode(params[0])) {
         errors.push(`Unknown exception code: 0x${params[0].toString(16)}`);
@@ -99,7 +118,7 @@ const BUG_CHECK_VALIDATIONS: Map<number, BugCheckValidation> = new Map([
       }
       
       // Exception parameters depend on the exception code
-      if (params[0] === 0xC0000005n) { // ACCESS_VIOLATION
+      if (normalizedCode === 0xC0000005n) { // ACCESS_VIOLATION
         // Parameter 0: 0=Read, 1=Write, 8=Execute
         const accessType = params[2];
         if (accessType !== 0n && accessType !== 1n && accessType !== 8n) {
@@ -235,8 +254,8 @@ const BUG_CHECK_VALIDATIONS: Map<number, BugCheckValidation> = new Map([
         errors.push(`Invalid memory address: 0x${params[0].toString(16)}`);
       }
       
-      // IRQL must be > DISPATCH_LEVEL (2) for this bug check
-      if (params[1] <= 2n || !validators.isValidIrql(params[1])) {
+      // IRQL must be >= DISPATCH_LEVEL (2) for this bug check
+      if (params[1] < 2n || !validators.isValidIrql(params[1])) {
         errors.push(`Invalid IRQL for DRIVER_IRQL_NOT_LESS_OR_EQUAL: ${params[1]}`);
       }
       
@@ -545,8 +564,8 @@ export function analyzeBugCheckParameters(
       }
       break;
       
-    case 0x1E: // KMODE_EXCEPTION_NOT_HANDLED
-      const exceptionCode = params[0];
+    case 0x1E: { // KMODE_EXCEPTION_NOT_HANDLED
+      const exceptionCode = normalizeExceptionCode(params[0]) ?? params[0];
       analysis += `Exception code: 0x${exceptionCode.toString(16)}\n`;
       analysis += `Exception at: 0x${params[1].toString(16)}`;
       
@@ -563,6 +582,7 @@ export function analyzeBugCheckParameters(
         severity = 'critical';
       }
       break;
+    }
       
     case 0x50: // PAGE_FAULT_IN_NONPAGED_AREA
       analysis += `Failed to access: 0x${params[0].toString(16)}\n`;

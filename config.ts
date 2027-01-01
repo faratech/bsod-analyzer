@@ -1,5 +1,5 @@
 // Application Configuration
-import { FILE_SIZE_THRESHOLDS } from './constants';
+import { FILE_SIZE_THRESHOLDS } from './constants.ts';
 
 export const config = {
     // Advertisement Settings

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useCallback, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useAnalytics } from '../hooks/useAnalytics';
 
 declare global {
@@ -59,48 +59,54 @@ const PayPalDonateButton: React.FC<PayPalDonateButtonProps> = ({
     const [sdkFailed, setSdkFailed] = useState(false);
     const { trackDonation } = useAnalytics();
 
-    const renderButton = useCallback(async () => {
-        if (!mountRef.current) return;
-
-        try {
-            await loadPayPalSdk();
-
-            if (!window.PayPal?.Donation) return;
-
-            const config: Record<string, unknown> = {
-                env: 'production',
-                business: 'admin@windowsforum.com',
-                item_name: 'BSOD AI Analyzer Support',
-                currency_code: 'USD',
-                no_recurring: isMonthly ? '0' : '1',
-                image: {
-                    src: 'https://www.paypalobjects.com/en_US/i/btn/btn_donateCC_LG.gif',
-                    title: 'PayPal - The safer, easier way to pay online!',
-                    alt: 'Donate with PayPal button',
-                },
-                onComplete: () => {
-                    trackDonation(amount || '0', isMonthly ? 'monthly' : 'one-time');
-                },
-            };
-
-            if (amount) {
-                config.amount = amount;
-            }
-
-            // Re-renders (amount change) must replace the previous button,
-            // not stack a second one inside the same container.
-            document.getElementById(buttonId)?.replaceChildren();
-            window.PayPal.Donation.Button(config).render(`#${buttonId}`);
-        } catch {
-            // Fallback: render a direct link if SDK fails to load. JSX rather
-            // than innerHTML so no prop can ever become markup (issue #81).
-            setSdkFailed(true);
-        }
-    }, [amount, buttonText, isMonthly, trackDonation, buttonId]);
-
     useEffect(() => {
+        let cancelled = false;
+
+        const renderButton = async () => {
+            if (!mountRef.current) return;
+
+            try {
+                await loadPayPalSdk();
+
+                if (cancelled || !mountRef.current || !window.PayPal?.Donation) return;
+
+                const config: Record<string, unknown> = {
+                    env: 'production',
+                    business: 'admin@windowsforum.com',
+                    item_name: 'BSOD AI Analyzer Support',
+                    currency_code: 'USD',
+                    no_recurring: isMonthly ? '0' : '1',
+                    image: {
+                        src: 'https://www.paypalobjects.com/en_US/i/btn/btn_donateCC_LG.gif',
+                        title: 'PayPal - The safer, easier way to pay online!',
+                        alt: 'Donate with PayPal button',
+                    },
+                    onComplete: () => {
+                        trackDonation(amount || '0', isMonthly ? 'monthly' : 'one-time');
+                    },
+                };
+
+                if (amount) {
+                    config.amount = amount;
+                }
+
+                // Re-renders (amount change) must replace the previous button,
+                // not stack a second one inside the same container.
+                document.getElementById(buttonId)?.replaceChildren();
+                window.PayPal.Donation.Button(config).render(`#${buttonId}`);
+            } catch {
+                if (cancelled) return;
+                // Fallback: render a direct link if SDK fails to load. JSX rather
+                // than innerHTML so no prop can ever become markup (issue #81).
+                setSdkFailed(true);
+            }
+        };
+
         renderButton();
-    }, [renderButton]);
+        return () => {
+            cancelled = true;
+        };
+    }, [amount, isMonthly, trackDonation, buttonId]);
 
     if (sdkFailed) {
         const params = new URLSearchParams({

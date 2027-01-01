@@ -637,3 +637,41 @@ test('a question that names the culprit from the report reaches the model', asyn
     assert.equal(server.calls.chat.length, 1);
   } finally { await server.close(); }
 });
+
+test('when refund cap is exhausted, error responses do not falsely claim the question was not counted (#465)', async () => {
+  const server = await start({
+    generateChat: async () => ({ text: 'not json', usageMetadata: {} }),
+    tierLimits: () => ({ requests: 8, tokens: 1_000_000 })
+  });
+  try {
+    const { cookie } = await withPass(server);
+    // Cap is max(2, floor(8/4)) = 2: first two are refunded ("was not counted"), third is NOT refunded.
+    const r1 = await ask(server, cookie, {});
+    const r2 = await ask(server, cookie, {});
+    const r3 = await ask(server, cookie, {});
+    assert.match(r1.json.error, /not counted/);
+    assert.match(r2.json.error, /not counted/);
+    assert.doesNotMatch(r3.json.error, /not counted/, 'third failure hit refund cap and was counted');
+  } finally { await server.close(); }
+});
+
+test('mid-stream failure settles unused pessimistic estimate tokens instead of leaking token quota (#465)', async () => {
+  const server = await start({
+    tierLimits: () => ({ requests: 10, tokens: 30_000 }),
+    generateChat: streaming(['TOPIC: yes\n', 'Partial answer started here. ', 'More words'], {
+      gap: 20,
+      fail: Object.assign(new Error('stream cut off mid-flight'), { code: 'AI_UPSTREAM_ERROR' })
+    })
+  });
+  try {
+    const { cookie } = await withPass(server);
+    // Run three mid-stream failures with small actual tokens; if the pessimistic
+    // estimate were not settled back down on mid-stream error, the 30k token
+    // limit would reject subsequent calls with 429 BSOD_AI_QUOTA.
+    for (let i = 0; i < 3; i += 1) {
+      const s = await stream(server, cookie);
+      assert.equal(s.status, 200, `attempt ${i} should fit in token budget`);
+      assert.equal(s.events.at(-1)?.event, 'error');
+    }
+  } finally { await server.close(); }
+});

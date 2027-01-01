@@ -349,6 +349,9 @@ export function createAnalysisCacheCodec({
     throw new TypeError('maxDecompressedBytes must be a positive safe integer');
   }
 
+  let verifiedDictionary = null;
+  let verifiedDictionaryId = null;
+
   return Object.freeze({
     async encode(value, { compress = true } = {}) {
       if (typeof compress !== 'boolean') {
@@ -364,8 +367,14 @@ export function createAnalysisCacheCodec({
       }
       validateDictionaryId(current.id, 'Current dictionary ID');
       const dictionary = asBuffer(current.bytes, 'Current dictionary');
-      if (getDictionaryId(dictionary) !== current.id) {
-        throw new ZstdDictionaryError('The current Zstandard dictionary does not match its ID');
+      // Avoid re-hashing the immutable 32 KB dictionary with SHA-256 on every
+      // encode call when the buffer reference and ID are unchanged (#471).
+      if (dictionary !== verifiedDictionary || current.id !== verifiedDictionaryId) {
+        if (getDictionaryId(dictionary) !== current.id) {
+          throw new ZstdDictionaryError('The current Zstandard dictionary does not match its ID');
+        }
+        verifiedDictionary = dictionary;
+        verifiedDictionaryId = current.id;
       }
 
       let frame;

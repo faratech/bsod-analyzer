@@ -398,29 +398,53 @@ function isValidBugCheckCode(code: number): boolean {
            code === 0xDEADDEAD || code === 0x0000DEAD;
 }
 
+// Normalize a 32-bit NTSTATUS/exception code that may have been sign-extended
+// to 64 bits on x64 (0xFFFFFFFFC0xxxxxx / 0xFFFFFFFF80xxxxxx).
+function normalizeExceptionCode(param: bigint): bigint | null {
+    if (param < 0n) return null;
+    const upper = param >> 32n;
+    if (upper !== 0n && upper !== 0xFFFFFFFFn) return null;
+    const low = param & 0xFFFFFFFFn;
+    if (upper === 0xFFFFFFFFn && (low & 0x80000000n) === 0n) return null;
+    return low;
+}
+
 // Helper to validate parameters based on bug check code
-function validateBugCheckParamsBasic(code: number, p1: number, p2: number, p3: number, p4: number): boolean {
+function validateBugCheckParamsBasic(code: number, p1: bigint, p2: bigint, p3: bigint, p4: bigint): boolean {
     // Special validation for known bug check codes
     switch (code) {
-        case 0x1E: // KMODE_EXCEPTION_NOT_HANDLED
-            // P1 is the exception code: an error NTSTATUS, or a facility-0
-            // warning such as 0x80000002 DATATYPE_MISALIGNMENT (documented),
-            // 0x80000003 BREAKPOINT or 0x80000004 SINGLE_STEP
-            return (p1 >= 0xC0000000 && p1 <= 0xC0FFFFFF) || (p1 >= 0x80000001 && p1 <= 0x8000FFFF);
+        case 0x1E: { // KMODE_EXCEPTION_NOT_HANDLED
+            // P1 is the exception code (may be sign-extended to 64 bits on x64):
+            // an error NTSTATUS, or a facility-0 warning such as 0x80000002
+            // DATATYPE_MISALIGNMENT (documented), 0x80000003 BREAKPOINT or
+            // 0x80000004 SINGLE_STEP.
+            const status = normalizeExceptionCode(p1);
+            return status !== null && (
+                (status >= 0xC0000000n && status <= 0xC0FFFFFFn) ||
+                (status >= 0x80000001n && status <= 0x8000FFFFn)
+            );
+        }
 
         case 0xE2: // MANUALLY_INITIATED_CRASH: no parameters
         case 0xDEADDEAD: // MANUALLY_INITIATED_CRASH1: four reserved parameters
             // Normally all zero, so the default non-zero check would drop them
             return true;
             
-        case 0x7E: // SYSTEM_THREAD_EXCEPTION_NOT_HANDLED
-            // P2 is the faulting instruction address (kernel space)
-            return p2 === 0 || p2 > 0x80000000;
+        case 0x7E: { // SYSTEM_THREAD_EXCEPTION_NOT_HANDLED
+            // P1 is the exception code (may be sign-extended to 64 bits on x64);
+            // P2 is the faulting instruction address (kernel space).
+            const status = normalizeExceptionCode(p1);
+            const validStatus = status !== null && (
+                (status >= 0xC0000000n && status <= 0xC0FFFFFFn) ||
+                (status >= 0x80000001n && status <= 0x8000FFFFn)
+            );
+            return validStatus && (p2 === 0n || p2 > 0x80000000n);
+        }
 
         case 0xA: // IRQL_NOT_LESS_OR_EQUAL
         case 0xD1: // DRIVER_IRQL_NOT_LESS_OR_EQUAL
             // P2 is the IRQL at the time of the fault (0..31)
-            return p2 < 0x20;
+            return p2 >= 0n && p2 < 0x20n;
 
         case 0x50: // PAGE_FAULT_IN_NONPAGED_AREA
             // P2 is the access type (0 read, 2 write, 0x10 execute; 1/8 on Arm or before 1507): no
@@ -429,17 +453,18 @@ function validateBugCheckParamsBasic(code: number, p1: number, p2: number, p3: n
             
         case 0x133: // DPC_WATCHDOG_VIOLATION
             // P1 is 0 or 1, P2 is timeout value
-            return (p1 === 0 || p1 === 1) && p2 > 0;
+            return (p1 === 0n || p1 === 1n) && p2 > 0n;
             
         case 0x124: // WHEA_UNCORRECTABLE_ERROR
             // P1 is the error source type (0x0..0x12 documented)
-            return p1 >= 0 && p1 <= 0x12;
+            return p1 >= 0n && p1 <= 0x12n;
             
         default:
             // For unknown codes, at least one parameter should be non-zero
-            // and not all 0xFFFFFFFF
-            return (p1 !== 0 || p2 !== 0 || p3 !== 0 || p4 !== 0) &&
-                   !(p1 === 0xFFFFFFFF && p2 === 0xFFFFFFFF && p3 === 0xFFFFFFFF && p4 === 0xFFFFFFFF);
+            // and not all 0xFFFFFFFF / 0xFFFFFFFFFFFFFFFF
+            return (p1 !== 0n || p2 !== 0n || p3 !== 0n || p4 !== 0n) &&
+                   !(p1 === 0xFFFFFFFFn && p2 === 0xFFFFFFFFn && p3 === 0xFFFFFFFFn && p4 === 0xFFFFFFFFn) &&
+                   !(p1 === 0xFFFFFFFFFFFFFFFFn && p2 === 0xFFFFFFFFFFFFFFFFn && p3 === 0xFFFFFFFFFFFFFFFFn && p4 === 0xFFFFFFFFFFFFFFFFn);
     }
 }
 
@@ -513,15 +538,15 @@ export function extractBugCheckInfo(buffer: ArrayBuffer): BugCheckInfo | null {
                 const bugCheckData = parser.getBugCheckInfo();
 
                 if (bugCheckData) {
-                    const [bp1, bp2, bp3, bp4] = bugCheckData.parameters;
-                    if (validateBugCheckParamsBasic(bugCheckData.code, Number(bp1), Number(bp2), Number(bp3), Number(bp4))) {
+                    const [bp1 = 0n, bp2 = 0n, bp3 = 0n, bp4 = 0n] = bugCheckData.parameters;
+                    if (validateBugCheckParamsBasic(bugCheckData.code, bp1, bp2, bp3, bp4)) {
                         console.log(`[BugCheck] Found via MinidumpParser: 0x${bugCheckData.code.toString(16).padStart(8, '0')} (${BUG_CHECK_CODES[bugCheckData.code] || 'UNKNOWN'})`);
                         return createBugCheckInfo(
                             bugCheckData.code,
-                            bp1 || 0n,
-                            bp2 || 0n,
-                            bp3 || 0n,
-                            bp4 || 0n
+                            bp1,
+                            bp2,
+                            bp3,
+                            bp4
                         );
                     }
                     console.log('[BugCheck] MinidumpParser bug check failed parameter validation, ignoring');
@@ -556,8 +581,10 @@ export function isLegitimateModuleName(name: string): boolean {
         return false;
     }
     
-    // Must match Windows module naming patterns
-    if (!/^[a-zA-Z0-9_\-]+\.(sys|dll|exe)$/i.test(name)) {
+    // Must match Windows module naming patterns (aligned with
+    // isPlausibleModuleFileName, allowing inner dots for drivers such as
+    // Microsoft.Bluetooth.Legacy.LEEnumerator.sys while rejecting traversal/double dots).
+    if (!isPlausibleModuleFileName(name) || name.includes('..')) {
         return false;
     }
     
@@ -637,17 +664,17 @@ export function extractModuleList(buffer: ArrayBuffer, strings: string): ModuleI
     // The 60-character stem cap matches isLegitimateModuleName's 64-character
     // limit on the full name.
     const modulePatterns = [
-        // Standard module names
-        new RegExp('(?<![a-zA-Z0-9_\\-])([a-zA-Z0-9_\\-]{1,60}\\.(sys|dll|exe))', 'gi'),
+        // Standard module names (inner dots allowed for dotted Windows drivers)
+        new RegExp('(?<![a-zA-Z0-9_.\\-])([a-zA-Z0-9_\\-][a-zA-Z0-9_.\\-]{0,59}\\.(?:sys|dll|exe))', 'gi'),
         // Module with version info
-        new RegExp('(?<![a-zA-Z0-9_\\-])([a-zA-Z0-9_\\-]{1,60}\\.(sys|dll|exe))\\s{1,16}\\d{1,10}\\.\\d{1,10}\\.\\d{1,10}\\.\\d{1,10}', 'gi'),
+        new RegExp('(?<![a-zA-Z0-9_.\\-])([a-zA-Z0-9_\\-][a-zA-Z0-9_.\\-]{0,59}\\.(?:sys|dll|exe))\\s{1,16}\\d{1,10}\\.\\d{1,10}\\.\\d{1,10}\\.\\d{1,10}', 'gi'),
         // Module with company name
-        new RegExp('(?<!\\w)(\\w{1,64}\\s{1,8}\\w{1,64})?\\s{0,8}-\\s{0,8}([a-zA-Z0-9_][a-zA-Z0-9_\\-]{0,59}\\.(sys|dll|exe))', 'gi'),
+        new RegExp('(?<!\\w)(?:\\w{1,64}\\s{1,8}\\w{1,64})?\\s{0,8}-\\s{0,8}([a-zA-Z0-9_][a-zA-Z0-9_.\\-]{0,59}\\.(?:sys|dll|exe))', 'gi'),
         // Full path modules: backslash-separated segments, so the split between
         // directory and file name is never ambiguous
-        new RegExp('[A-Z]:\\\\(?:[^"<>|?*\\n\\r\\\\]{1,255}\\\\){0,32}([a-zA-Z0-9_\\-]{1,60}\\.(sys|dll|exe))', 'gi'),
+        new RegExp('[A-Z]:\\\\(?:[^"<>|?*\\n\\r\\\\]{1,255}\\\\){0,32}([a-zA-Z0-9_\\-][a-zA-Z0-9_.\\-]{0,59}\\.(?:sys|dll|exe))', 'gi'),
         // System32 modules
-        new RegExp('system32\\\\([a-zA-Z0-9_\\-]{1,60}\\.(sys|dll|exe))', 'gi')
+        new RegExp('system32\\\\([a-zA-Z0-9_\\-][a-zA-Z0-9_.\\-]{0,59}\\.(?:sys|dll|exe))', 'gi')
     ];
     // The prompt carries only the first MAX_STRINGS_LENGTH (25,000 chars) of
     // these strings; the module scan looks further, bounded at 256 KB so the
@@ -656,6 +683,7 @@ export function extractModuleList(buffer: ArrayBuffer, strings: string): ModuleI
     
     // First pass: Extract all module names
     for (const pattern of modulePatterns) {
+        if (modules.length >= 100) break;
         const matches = scanned.matchAll(pattern);
         for (const match of matches) {
             // Extract just the filename
@@ -708,22 +736,32 @@ export function extractModuleList(buffer: ArrayBuffer, strings: string): ModuleI
         if (view.getUint16(i, true) === 0x5A4D) { // "MZ"
             try {
                 const e_lfanew = view.getUint32(i + 60, true);
-                if (i + e_lfanew + 4 < buffer.byteLength) {
+                if (i + e_lfanew + 84 <= buffer.byteLength) {
                     const peSignature = view.getUint32(i + e_lfanew, true);
                     if (peSignature === 0x00004550) { // "PE\0\0"
                         // Found a PE header, extract info
                         const timestamp = view.getUint32(i + e_lfanew + 8, true);
                         const sizeOfImage = view.getUint32(i + e_lfanew + 80, true);
                         
-                        // Try to find module name nearby
+                        // Try to find module name nearby; keep only a validated basename
                         const nearbyString = extractNearbyString(buffer, i, 256);
-                        if (nearbyString && nearbyString.match(/\.(sys|dll|exe)/i)) {
-                            modules.push({
-                                name: nearbyString,
-                                base: BigInt(i),
-                                size: sizeOfImage,
-                                timestamp: timestamp,
-                            });
+                        if (nearbyString) {
+                            const baseName = nearbyString.split(/[\\/]/).pop()?.trim() ?? '';
+                            const key = baseName.toLowerCase();
+                            if (
+                                baseName &&
+                                isPlausibleModuleFileName(baseName) &&
+                                isLegitimateModuleName(baseName) &&
+                                !seen.has(key)
+                            ) {
+                                seen.add(key);
+                                modules.push({
+                                    name: baseName,
+                                    base: BigInt(i),
+                                    size: sizeOfImage,
+                                    timestamp: timestamp,
+                                });
+                            }
                         }
                     }
                 }

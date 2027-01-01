@@ -48,8 +48,15 @@ test('GET /api/stats serves snapshot with ETag, Cache-Control and 304 revalidati
     assert.equal(revalidated.status, 304);
     assert.equal(revalidated.body, '');
 
+    // RFC 9110 weak ETag and wildcard matching (#467).
+    const weakRevalidated = await get(server.port, '/api/stats', { 'if-none-match': `W/${etag}` });
+    assert.equal(weakRevalidated.status, 304);
+    const wildcardRevalidated = await get(server.port, '/api/stats', { 'if-none-match': '*' });
+    assert.equal(wildcardRevalidated.status, 304);
+
     const changed = await get(server.port, '/api/stats', { 'if-none-match': '"stale-etag"' });
     assert.equal(changed.status, 200);
+    assert.equal(changed.headers.get('etag'), etag, 'memoized ETag matches across requests');
     // Snapshot was served from cache both times; no rebuild happened.
     assert.equal(store._builds(), 0);
   } finally {

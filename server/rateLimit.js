@@ -22,7 +22,20 @@ function ipv6Prefix64(address) {
 // single client rotate addresses to reset every per-IP limit.
 export function normalizeRateLimitIp(value) {
   const ip = String(value || 'unknown').split(',')[0].trim();
-  const normalized = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+  const lower = ip.toLowerCase();
+  let normalized = ip;
+  if (lower.startsWith('::ffff:')) {
+    normalized = lower.slice(7);
+  } else {
+    const expanded = lower.match(/^(?:0{1,4}:){5}ffff:(.+)$/);
+    if (expanded) normalized = expanded[1];
+  }
+  const hexMapped = normalized.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMapped && (lower.startsWith('::ffff:') || /^(?:0{1,4}:){5}ffff:/.test(lower))) {
+    const hi = parseInt(hexMapped[1], 16);
+    const lo = parseInt(hexMapped[2], 16);
+    normalized = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
   if (net.isIPv4(normalized)) return normalized;
   if (net.isIPv6(normalized)) return `${ipv6Prefix64(normalized)}::/64`;
   return normalized || 'unknown';
@@ -41,21 +54,32 @@ export function jsonRateLimitHandler(_req, res) {
 // to max-instances times its limit. The cost-bearing limiters pass a shared
 // store (server/sharedCounters.js) that falls back to this one; the cheap,
 // high-volume guards stay per instance.
-export function createMemoryRateLimitStore(windowMs, { sweepIntervalMs = 60 * 1000 } = {}) {
+export function createMemoryRateLimitStore(windowMs, { sweepIntervalMs = 60 * 1000, maxEntries = 50_000 } = {}) {
   const hits = new Map();
   let nextSweepAt = 0;
+
+  function sweep(now) {
+    nextSweepAt = now + sweepIntervalMs;
+    for (const [existingKey, entry] of hits) {
+      if (entry.resetTime.getTime() <= now) hits.delete(existingKey);
+    }
+  }
+
   return {
     async increment(key) {
       const now = Date.now();
       // Periodic (not per-request) sweep so expired keys cannot accumulate.
       if (now >= nextSweepAt) {
-        nextSweepAt = now + sweepIntervalMs;
-        for (const [existingKey, entry] of hits) {
-          if (entry.resetTime.getTime() <= now) hits.delete(existingKey);
-        }
+        sweep(now);
       }
       let entry = hits.get(key);
       if (!entry || entry.resetTime.getTime() <= now) {
+        if (!entry && hits.size >= maxEntries) {
+          sweep(now);
+          while (hits.size >= maxEntries) {
+            hits.delete(hits.keys().next().value);
+          }
+        }
         entry = { totalHits: 0, resetTime: new Date(now + windowMs) };
         hits.set(key, entry);
       }

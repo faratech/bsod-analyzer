@@ -58,7 +58,12 @@ function isResolvedCallStack(callStack) {
 const UNNAMED_BUG_CHECK = 'UNKNOWN';
 
 function bugCheckNumber(code) {
-  return Number.parseInt((stringValue(code) || '').replace(/^0x/i, ''), 16) || 0;
+  const text = stringValue(code);
+  if (!text) return null;
+  const match = /^(?:0x)?([0-9a-f]+)$/i.exec(text);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1], 16);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function mapStructuredSignalToReport(structured, options = {}) {
@@ -91,7 +96,7 @@ function mapStructuredSignalToReport(structured, options = {}) {
       name: bugName || UNNAMED_BUG_CHECK,
       parameters: parameters.map((value, index) => {
         let meaning;
-        if (typeof options.explainBugCheckParameter === 'function') {
+        if (numericBugCode !== null && typeof options.explainBugCheckParameter === 'function') {
           try {
             meaning = options.explainBugCheckParameter(
               numericBugCode,
@@ -206,7 +211,7 @@ function extractKernelImageVersion(output) {
     if (version) return version;
   }
 
-  const imageName = output.match(/^\s*IMAGE_NAME:\s*(\S+)/im)?.[1];
+  const imageName = output.match(/^\s*IMAGE_NAME:[ \t]*(\S[^\r\n]*)/im)?.[1]?.trim();
   if (imageName && /^nt(?:krnlmp|oskrnl)\.exe$/i.test(imageName)) {
     return output.match(/^\s*IMAGE_VERSION:\s*(10\.0\.\d{5}\.\d+)\b/im)?.[1];
   }
@@ -244,25 +249,26 @@ function parseStackText(stackText) {
 
 function parseWinDbgOutput(output) {
   if (typeof output !== 'string' || !output) return {};
+  const text = output.replace(/\r\n/g, '\n');
   const result = {};
 
-  setString(result, 'failureBucketId', output.match(/FAILURE_BUCKET_ID:\s*(.+)/i)?.[1]);
-  setString(result, 'symbolName', output.match(/SYMBOL_NAME:\s*(.+)/i)?.[1]);
-  setString(result, 'moduleName', output.match(/MODULE_NAME:\s*(\S+)/i)?.[1]);
-  setString(result, 'imageName', output.match(/IMAGE_NAME:\s*(\S+)/i)?.[1]);
-  if (setString(result, 'imageVersion', output.match(/IMAGE_VERSION:\s*(.+)/i)?.[1])) {
+  setString(result, 'failureBucketId', text.match(/FAILURE_BUCKET_ID:\s*(.+)/i)?.[1]);
+  setString(result, 'symbolName', text.match(/SYMBOL_NAME:\s*(.+)/i)?.[1]);
+  setString(result, 'moduleName', text.match(/MODULE_NAME:\s*(\S+)/i)?.[1]);
+  setString(result, 'imageName', text.match(/IMAGE_NAME:[ \t]*(\S[^\n]*)/i)?.[1]);
+  if (setString(result, 'imageVersion', text.match(/IMAGE_VERSION:\s*(.+)/i)?.[1])) {
     result.imageBuild = compactWindowsBuild(result.imageVersion);
   }
 
-  setString(result, 'faultAddress', output.match(/TRAP_FRAME:.*Rip\s*=\s*([0-9a-fA-F`]+)/i)?.[1]
-    || output.match(/FAULTING_IP:\s*\S+\s*([0-9a-fA-F`]+)/i)?.[1]
-    || extractFaultAddress(output, /READ_ADDRESS:/i)
-    || extractFaultAddress(output, /WRITE_ADDRESS:/i));
+  setString(result, 'faultAddress', text.match(/TRAP_FRAME:.*Rip\s*=\s*([0-9a-fA-F`]+)/i)?.[1]
+    || text.match(/FAULTING_IP:\s*\S+\s*([0-9a-fA-F`]+)/i)?.[1]
+    || extractFaultAddress(text, /READ_ADDRESS:/i)
+    || extractFaultAddress(text, /WRITE_ADDRESS:/i));
 
   const systemInfo = {};
-  setString(systemInfo, 'processName', output.match(/PROCESS_NAME:[ \t]*(\S[^\r\n]*)/i)?.[1].trim());
-  setString(systemInfo, 'windowsVersion', extractWinDbgWindowsVersion(output));
-  const kernelImageVersion = extractKernelImageVersion(output);
+  setString(systemInfo, 'processName', text.match(/PROCESS_NAME:[ \t]*(\S[^\n]*)/i)?.[1]?.trim());
+  setString(systemInfo, 'windowsVersion', extractWinDbgWindowsVersion(text));
+  const kernelImageVersion = extractKernelImageVersion(text);
   if (kernelImageVersion) {
     systemInfo.kernelImageVersion = kernelImageVersion;
     systemInfo.kernelBuild = compactWindowsBuild(kernelImageVersion);
@@ -270,14 +276,14 @@ function parseWinDbgOutput(output) {
     systemInfo.kernelImageVersion = result.imageVersion;
     systemInfo.kernelBuild = compactWindowsBuild(result.imageVersion);
   }
-  setString(systemInfo, 'systemUptime', output.match(/SYSTEM_UPTIME:\s*(.+)/i)?.[1]);
+  setString(systemInfo, 'systemUptime', text.match(/SYSTEM_UPTIME:\s*(.+)/i)?.[1]);
   if (Object.keys(systemInfo).length > 0) result.systemInfo = systemInfo;
 
-  const stackMatch = output.match(/STACK_TEXT:\s*([\s\S]*?)(?=\n\n[A-Z_]+:|CHKIMG_EXTENSION|SYMBOL_NAME|\n\nFOLLOWUP|$)/i);
+  const stackMatch = text.match(/STACK_TEXT:\s*([\s\S]*?)(?=\n\n[A-Z_]+:|CHKIMG_EXTENSION|SYMBOL_NAME|\n\nFOLLOWUP|$)/i);
   const callStack = stackMatch ? parseStackText(stackMatch[1]) : [];
   if (callStack.length > 0) result.callStack = callStack;
 
-  result.rawWinDbgOutput = extractFullAnalyzeOutput(output) || output;
+  result.rawWinDbgOutput = extractFullAnalyzeOutput(text) || text;
   return result;
 }
 
@@ -296,8 +302,10 @@ function mergeReportWithWinDbgFields(report, structuredFields = {}, parsedFields
   else delete merged.systemInfo;
   // The report may name a stop code WinDBG left unnamed, if it is the same one.
   const reportName = stringValue(report?.bugCheck?.name);
+  const mergedCode = bugCheckNumber(merged.bugCheck?.code);
+  const reportCode = bugCheckNumber(report?.bugCheck?.code);
   if (reportName && merged.bugCheck?.name === UNNAMED_BUG_CHECK
-      && bugCheckNumber(merged.bugCheck.code) === bugCheckNumber(report.bugCheck.code)) {
+      && mergedCode !== null && mergedCode === reportCode) {
     merged.bugCheck = { ...merged.bugCheck, name: reportName };
   }
   // The parsed STACK_TEXT replaces the structured stack only when it actually

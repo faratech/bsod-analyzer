@@ -270,3 +270,19 @@ test('a stop code without a name keeps the name the report has for it', () => {
   const printed = { bugCheck: { ...fields.bugCheck, name: 'MEMORY_MANAGEMENT' } };
   assert.equal(mergeReportWithWinDbgFields({ bugCheck: { code: '0x1A', name: 'SOMETHING_ELSE' } }, printed).bugCheck.name, 'MEMORY_MANAGEMENT');
 });
+
+test('strict bugCheckNumber refuses non-hex garbage and parseWinDbgOutput handles CRLF and spaced IMAGE_NAME (#466)', () => {
+  // Invalid/non-hex bugcheck codes must not match each other (both null, never NaN/0).
+  const invalidMerged = mergeReportWithWinDbgFields(
+    { summary: 's', bugCheck: { code: 'not-a-code', name: 'SHOULD_NOT_WIN', parameters: [] } },
+    { bugCheck: { code: 'also-invalid', name: 'UNKNOWN', parameters: [] } }
+  );
+  assert.equal(invalidMerged.bugCheck.name, 'UNKNOWN');
+
+  // CRLF and IMAGE_NAME with spaces are parsed cleanly.
+  const parsed = parseWinDbgOutput(
+    'BUGCHECK_CODE:  d1\r\nIMAGE_NAME:  My Cool Driver.sys  \r\nMODULE_NAME: mycool\r\n'
+  );
+  assert.equal(parsed.imageName, 'My Cool Driver.sys');
+  assert.equal(parsed.moduleName, 'mycool');
+});

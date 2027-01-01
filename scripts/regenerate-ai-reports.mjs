@@ -90,31 +90,37 @@ const ROUTES = [
 // BigQuery writer (batched insertAll with a refreshed gcloud token)
 // ---------------------------------------------------------------------------
 let token = { value: null, at: 0 };
-function bqToken() {
-  if (!token.value || Date.now() - token.at > 30 * 60_000) {
+function bqToken(forceRefresh = false) {
+  if (forceRefresh || !token.value || Date.now() - token.at > 30 * 60_000) {
     token = { value: execFileSync('gcloud', ['auth', 'print-access-token'], { encoding: 'utf8' }).trim(), at: Date.now() };
   }
   return token.value;
 }
 const pendingRows = [];
 let flushing = Promise.resolve();
+let flushError = null;
 let rowsWritten = 0;
 async function insertBatch(rows) {
   const body = JSON.stringify({ rows: rows.map(r => ({ insertId: r.report_id, json: r })) });
+  let forceTokenRefresh = false;
   for (let attempt = 1; ; attempt++) {
     const res = await fetch(`https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT}/datasets/bsod_corpus/tables/ai_reports/insertAll`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${bqToken()}`, 'Content-Type': 'application/json' },
-      body
+      headers: { Authorization: `Bearer ${bqToken(forceTokenRefresh)}`, 'Content-Type': 'application/json' },
+      body,
+      signal: AbortSignal.timeout(30_000)
     });
+    forceTokenRefresh = false;
     const out = await res.json().catch(() => ({}));
     if (res.ok && !out.insertErrors?.length) return;
+    if (res.status === 401) forceTokenRefresh = true;
     if (attempt >= 5) throw new Error(`BigQuery insert failed: ${JSON.stringify(out.insertErrors?.[0] || out.error || res.status).slice(0, 300)}`);
     await new Promise(r => setTimeout(r, 1000 * attempt));
   }
 }
 function flush(force = false) {
   flushing = flushing.then(async () => {
+    if (flushError) throw flushError;
     while (pendingRows.length && (force || pendingRows.length >= 25)) {
       const batch = [];
       let bytes = 0;
@@ -130,6 +136,14 @@ function flush(force = false) {
     }
   });
   return flushing;
+}
+function scheduleFlush() {
+  flush(false).catch(error => {
+    if (!flushError) {
+      flushError = error;
+      console.error('[bq] background flush failed:', error?.message || error);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +234,7 @@ async function runJob(route, job, built) {
     }, { reportId: randomUUID() }));
     pendingRows.push({ row, jobId: job.job_id });
     route.done++;
-    if (pendingRows.length >= 25) flush();
+    if (pendingRows.length >= 25) scheduleFlush();
   } catch (error) {
     const status = error?.status;
     const message = String(error?.message || error);
@@ -281,6 +295,7 @@ async function main() {
 
   const running = new Set();
   while (queue.length || retryQueue.length || running.size) {
+    if (flushError) { console.error('BigQuery flush failed; stopping new API calls'); break; }
     if (!ROUTES.some(r => r.active)) { console.log('all routes are off; stopping'); break; }
     const route = (queue.length || retryQueue.length) ? pickRoute() : null;
     if (!route) {
@@ -294,8 +309,12 @@ async function main() {
     running.add(p);
   }
   await Promise.allSettled([...running]);
-  await flush(true);
-  clearInterval(status);
+  try {
+    if (flushError) throw flushError;
+    await flush(true);
+  } finally {
+    clearInterval(status);
+  }
 
   const summary = ROUTES.map(r => ({ route: r.name, model: r.model, done: r.done, failed: r.failed, billed: r.billed,
     input_tokens: r.input, cached_tokens: r.cached, output_tokens: r.output, cost_usd: Number(costOf(r).toFixed(4)), off_reason: r.reason || null }));

@@ -92,26 +92,30 @@ export function buildCorpusRow(job, { ingestSource = 'live', fileHash, fileSizeB
 // a rare giant result would exceed the request limit. If that is not enough the
 // largest fields follow, named in `omitted_for_size` (issue #221); `lossy` then
 // says the row no longer holds everything.
+const FIT_METADATA_KEYS = new Set(['stdout_omitted_for_size', 'omitted_for_size']);
+
 function fitResult(result) {
   if (result === null || typeof result !== 'object') return { json: result === null ? null : JSON.stringify(result), lossy: false };
   const sizeOf = value => Buffer.byteLength(JSON.stringify(JSON.stringify(value) ?? null));
-  let total = sizeOf(result);
-  if (total <= MAX_ROW_BYTES) return { json: JSON.stringify(result), lossy: false };
+  if (sizeOf(result) <= MAX_ROW_BYTES) return { json: JSON.stringify(result), lossy: false };
   const out = { ...result };
   if (typeof out.stdout === 'string') {
-    total -= sizeOf(out.stdout);
     out.stdout = null;
     out.stdout_omitted_for_size = true;
   }
   const omitted = [];
-  const bySize = Object.entries(out).map(([key, value]) => [key, sizeOf(value)]).sort((a, b) => b[1] - a[1]);
-  for (const [key, size] of bySize) {
-    if (total <= MAX_ROW_BYTES) break;
-    total -= size;
-    out[key] = null;
-    omitted.push(key);
+  if (sizeOf(out) > MAX_ROW_BYTES) {
+    const bySize = Object.entries(out)
+      .filter(([key, value]) => !FIT_METADATA_KEYS.has(key) && value !== null)
+      .map(([key, value]) => [key, sizeOf(value)])
+      .sort((a, b) => b[1] - a[1]);
+    for (const [key] of bySize) {
+      if (sizeOf(out) <= MAX_ROW_BYTES) break;
+      out[key] = null;
+      omitted.push(key);
+      out.omitted_for_size = omitted;
+    }
   }
-  if (omitted.length) out.omitted_for_size = omitted;
   return { json: JSON.stringify(out), lossy: omitted.length > 0 };
 }
 

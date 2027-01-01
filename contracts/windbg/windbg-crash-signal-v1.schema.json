@@ -195,6 +195,51 @@
         },
         "r10": {
           "type": "string"
+        },
+        "eip": {
+          "type": "string"
+        },
+        "esp": {
+          "type": "string"
+        },
+        "ebp": {
+          "type": "string"
+        },
+        "eax": {
+          "type": "string"
+        },
+        "ebx": {
+          "type": "string"
+        },
+        "ecx": {
+          "type": "string"
+        },
+        "edx": {
+          "type": "string"
+        },
+        "pc": {
+          "type": "string"
+        },
+        "sp": {
+          "type": "string"
+        },
+        "fp": {
+          "type": "string"
+        },
+        "lr": {
+          "type": "string"
+        },
+        "x0": {
+          "type": "string"
+        },
+        "x1": {
+          "type": "string"
+        },
+        "x2": {
+          "type": "string"
+        },
+        "x3": {
+          "type": "string"
         }
       },
       "additionalProperties": false

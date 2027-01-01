@@ -3,7 +3,7 @@
 // feeds anonymous aggregate statistics (see /privacy). The first render is always
 // "checked" so it matches the prerendered /analyzer page; a remembered opt-out,
 // or terms that changed since this browser last agreed, is applied after mount.
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   DATA_USE_STORAGE_KEY,
@@ -21,17 +21,32 @@ const DataUseAgreement: React.FC<DataUseAgreementProps> = ({ accepted, onChange 
   const id = useId();
   const helpId = `${id}-help`;
   const [termsChanged, setTermsChanged] = useState(false);
+  // Gate persistence Effect 2 until initial mount restore has completed so a
+  // StrictMode double-effect mount cannot wipe a persisted opt-out flag before
+  // Effect 1 reads it on the simulated remount.
+  const hydratedRef = useRef(false);
 
   useEffect(() => {
     // The terms changed since this browser agreed: ask again (issue #144).
     if (dataUseTermsChangedSinceAcceptance()) {
       setTermsChanged(true);
+      setDataUseAccepted(false);
       onChange(false);
-      return;
+    } else {
+      let declined = false;
+      try {
+        declined = window.localStorage.getItem(DATA_USE_STORAGE_KEY) === '1';
+      } catch { /* storage unavailable: keep the default */ }
+      if (declined) {
+        setDataUseAccepted(false);
+        onChange(false);
+      } else {
+        setDataUseAccepted(accepted);
+      }
     }
-    try {
-      if (window.localStorage.getItem(DATA_USE_STORAGE_KEY) === '1') onChange(false);
-    } catch { /* storage unavailable: keep the default */ }
+    return () => {
+      hydratedRef.current = false;
+    };
     // Restore once on mount only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -46,6 +61,10 @@ const DataUseAgreement: React.FC<DataUseAgreementProps> = ({ accepted, onChange 
   };
 
   useEffect(() => {
+    if (!hydratedRef.current) {
+      hydratedRef.current = true;
+      return;
+    }
     setDataUseAccepted(accepted);
     try {
       if (accepted) window.localStorage.removeItem(DATA_USE_STORAGE_KEY);

@@ -36,18 +36,20 @@ test('acceptsCurrentDataUseTerms trims and compares exactly', () => {
   assert.equal(acceptsCurrentDataUseTerms(undefined), false);
 });
 
-// Route wiring (issue #263): the middleware above only matters if the
-// dump-submitting routes run it, after authentication and the cost-bearing
-// limiters and before any body is parsed or buffered.
+// Route wiring (issue #263, #465): the middleware above only matters if the
+// dump-submitting routes run it after authentication and before any body is
+// parsed or buffered. On /api/windbg/upload (#465), requireDataUseTerms runs
+// after requireSession and requirePremiumWinDbg and BEFORE the rate limiters
+// so an unaccepted terms header does not burn upload rate-limit tokens.
 const BODY_PARSERS = new Set(['defaultJsonParser', 'single', 'array', 'fields', 'any']);
 const DUMP_ROUTES = [
-  ['/api/gemini/generateContent', ['geminiLimiter', 'geminiConcurrency'], 'defaultJsonParser'],
-  ['/api/windbg/upload', ['windbgUploadLimiter', 'windbgUploadSessionLimiter', 'windbgUploadConcurrency'], 'single'],
-  ['/api/extract-archive', ['archiveLimiter', 'archiveSessionLimiter', 'archiveConcurrency'], 'single']
+  ['/api/gemini/generateContent', ['geminiLimiter', 'geminiConcurrency'], [], 'defaultJsonParser'],
+  ['/api/windbg/upload', ['requirePremiumWinDbg'], ['windbgUploadCapGate', 'windbgUploadLimiter', 'windbgUploadSessionLimiter', 'windbgUploadConcurrency'], 'single'],
+  ['/api/extract-archive', ['archiveLimiter', 'archiveSessionLimiter', 'archiveConcurrency'], [], 'single']
 ];
 
-test('dump-submitting routes run requireDataUseTerms after the session and limiters, before the body parser', () => {
-  for (const [path, limiters, parser] of DUMP_ROUTES) {
+test('dump-submitting routes run requireDataUseTerms after auth and before body parsers (#263, #465)', () => {
+  for (const [path, beforeTerms, afterTerms, parser] of DUMP_ROUTES) {
     const chain = routeMiddleware('post', path);
     assert.ok(chain, `${path} must be registered`);
     const termsAt = chain.indexOf('requireDataUseTerms');
@@ -55,9 +57,13 @@ test('dump-submitting routes run requireDataUseTerms after the session and limit
     assert.equal(chain.lastIndexOf('requireDataUseTerms'), termsAt, `${path} runs requireDataUseTerms once`);
     const sessionAt = chain.indexOf('requireSession');
     assert.ok(sessionAt >= 0 && sessionAt < termsAt, `${path} must run requireSession before requireDataUseTerms: ${chain}`);
-    for (const limiter of limiters) {
-      const at = chain.indexOf(limiter);
-      assert.ok(at >= 0 && at < termsAt, `${path} must run ${limiter} before requireDataUseTerms: ${chain}`);
+    for (const mw of beforeTerms) {
+      const at = chain.indexOf(mw);
+      assert.ok(at >= 0 && at < termsAt, `${path} must run ${mw} before requireDataUseTerms: ${chain}`);
+    }
+    for (const mw of afterTerms) {
+      const at = chain.indexOf(mw);
+      assert.ok(at > termsAt, `${path} must run ${mw} after requireDataUseTerms: ${chain}`);
     }
     const parserAt = chain.indexOf(parser);
     assert.ok(parserAt > termsAt, `${path} must parse the body (${parser}) only after requireDataUseTerms: ${chain}`);

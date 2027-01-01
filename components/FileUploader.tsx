@@ -2,7 +2,7 @@ import React, { useState, useCallback, useEffect, useRef, memo } from 'react';
 import { UploadIcon } from './Icons';
 import { validateFiles } from '../utils/fileValidation';
 import CloudflareTurnstile, { type CloudflareTurnstileHandle } from './CloudflareTurnstile';
-import { hasTurnstileHint, initializeSession, markSessionInitialized, noteNewSession, onSessionInvalid, startSessionRefresh } from '../utils/sessionManager';
+import { hasTurnstileHint, initializeSession, markSessionInitialized, noteNewSession, onSessionInvalid, startSessionRefresh, stopSessionRefresh } from '../utils/sessionManager';
 import { ALLOWED_EXTENSIONS } from '../shared/ingestPolicy.js';
 import { TURNSTILE_SITE_KEY } from '../constants';
 
@@ -24,6 +24,24 @@ const FileUploader: React.FC<FileUploaderProps> = memo(({ onFilesAdded, currentF
   const [turnstileAttempt, setTurnstileAttempt] = useState(0);
   // Whether this attempt already reset the widget once (issue #277).
   const autoResetUsed = useRef(false);
+  // Track auto-clear timer for validation errors so it can be cancelled on new errors or unmount.
+  const errorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearErrorTimeout = useCallback(() => {
+    if (errorTimeoutRef.current !== null) {
+      clearTimeout(errorTimeoutRef.current);
+      errorTimeoutRef.current = null;
+    }
+  }, []);
+
+  const showTransientValidationErrors = useCallback((errors: string[], durationMs: number) => {
+    clearErrorTimeout();
+    setValidationErrors(errors);
+    errorTimeoutRef.current = setTimeout(() => {
+      errorTimeoutRef.current = null;
+      setValidationErrors([]);
+    }, durationMs);
+  }, [clearErrorTimeout]);
   
   // Check if user already has a valid session cookie
   useEffect(() => {
@@ -51,33 +69,36 @@ const FileUploader: React.FC<FileUploaderProps> = memo(({ onFilesAdded, currentF
     window.addEventListener('focus', handleFocus);
     const unsubscribeSessionInvalid = onSessionInvalid(() => {
       setIsVerified(false);
+      clearErrorTimeout();
       setValidationErrors(['Please complete the security check again']);
     });
     
     return () => {
       cancelled = true;
+      clearErrorTimeout();
+      stopSessionRefresh('uploader');
       window.removeEventListener('focus', handleFocus);
       unsubscribeSessionInvalid();
     };
-  }, []);
+  }, [clearErrorTimeout]);
 
   const ensureVerifiedSession = useCallback(async () => {
     if (!isVerified) {
-      setValidationErrors(['Please complete the security check first']);
-      setTimeout(() => setValidationErrors([]), 3000);
+      showTransientValidationErrors(['Please complete the security check first'], 3000);
       return false;
     }
 
     const sessionValid = await initializeSession(true);
     if (!sessionValid) {
       setIsVerified(false);
+      clearErrorTimeout();
       setValidationErrors(['Please complete the security check again']);
       return false;
     }
 
     startSessionRefresh('uploader');
     return true;
-  }, [isVerified]);
+  }, [isVerified, clearErrorTimeout, showTransientValidationErrors]);
 
   const handleDragEnter = useCallback((e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -98,20 +119,20 @@ const FileUploader: React.FC<FileUploaderProps> = memo(({ onFilesAdded, currentF
 
   const processFiles = useCallback(async (files: File[]) => {
     if (disabled) return;
+    clearErrorTimeout();
     setValidationErrors([]);
     
     const { validFiles, errors } = await validateFiles(files, currentFileCount);
     
     if (errors.length > 0) {
-      setValidationErrors(errors);
       // Show errors for 5 seconds then clear
-      setTimeout(() => setValidationErrors([]), 5000);
+      showTransientValidationErrors(errors, 5000);
     }
     
     if (validFiles.length > 0) {
       onFilesAdded(validFiles);
     }
-  }, [onFilesAdded, currentFileCount, disabled]);
+  }, [onFilesAdded, currentFileCount, disabled, clearErrorTimeout, showTransientValidationErrors]);
 
   const handleDrop = useCallback(async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -170,6 +191,7 @@ const FileUploader: React.FC<FileUploaderProps> = memo(({ onFilesAdded, currentF
       if (result.success) {
         setIsVerified(true);
         setVerificationError(false);
+        clearErrorTimeout();
         setValidationErrors([]);
         autoResetUsed.current = false;
         // Verification mints a new session id (#341).
@@ -187,6 +209,7 @@ const FileUploader: React.FC<FileUploaderProps> = memo(({ onFilesAdded, currentF
 
         // Show specific error message based on error code
         const errorMessage = result.error || 'Security verification failed. Please try again.';
+        clearErrorTimeout();
         setValidationErrors([errorMessage]);
 
         // Turnstile tokens are single-use: when Siteverify says the token was
@@ -206,21 +229,24 @@ const FileUploader: React.FC<FileUploaderProps> = memo(({ onFilesAdded, currentF
       // Network failure or a non-JSON answer: no automatic retry (issue #277).
       console.error('Turnstile verification error:', error);
       setVerificationError(true);
+      clearErrorTimeout();
       setValidationErrors(['Network error. Please check your connection and try again.']);
     }
-  }, [currentFileCount]);
+  }, [currentFileCount, clearErrorTimeout]);
 
   const handleTurnstileError = useCallback(() => {
     setVerificationError(true);
+    clearErrorTimeout();
     setValidationErrors(['Security check failed. Please try again.']);
-  }, []);
+  }, [clearErrorTimeout]);
 
   const retryTurnstile = useCallback(() => {
     autoResetUsed.current = false;
     setVerificationError(false);
+    clearErrorTimeout();
     setValidationErrors([]);
     setTurnstileAttempt(attempt => attempt + 1);
-  }, []);
+  }, [clearErrorTimeout]);
 
   const handleTurnstileExpire = useCallback(() => {
     setIsVerified(false);

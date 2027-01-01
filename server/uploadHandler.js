@@ -83,30 +83,48 @@ export function createUploadHandler({ limits, fileFilter, drainMs = DEFAULT_MULT
             const part = step.value;
             partFields = part.fields || partFields;
             if (part.type !== 'file') continue;
+            const drainPart = () => {
+              if (part.file && typeof part.file.resume === 'function') {
+                part.file.on?.('error', () => {});
+                part.file.resume();
+              }
+            };
             if (part.fieldname !== fieldName || file) {
+              drainPart();
               const err = new Error(`Unexpected file field "${part.fieldname}"`);
               err.code = 'LIMIT_UNEXPECTED_FILE';
               err.status = 400;
               throw err;
             }
 
-            const buffer = await part.toBuffer();
-            file = {
+            // Run fileFilter on metadata BEFORE buffering up to 100 MB into
+            // memory (#470); drain rejected streams cleanly.
+            const fileMeta = {
               fieldname: part.fieldname,
               originalname: part.filename,
               encoding: part.encoding,
-              mimetype: part.mimetype,
-              buffer,
-              size: buffer.length
+              mimetype: part.mimetype
             };
-
             await new Promise((resolve, reject) => {
-              fileFilter(req, file, (err, accepted) => {
-                if (err) return reject(err);
-                if (accepted === false) return reject(new Error('File upload rejected'));
+              fileFilter(req, fileMeta, (err, accepted) => {
+                if (err) {
+                  drainPart();
+                  return reject(err);
+                }
+                if (accepted === false) {
+                  drainPart();
+                  return reject(new Error('File upload rejected'));
+                }
                 resolve();
               });
             });
+
+            const buffer = await part.toBuffer();
+            file = {
+              ...fileMeta,
+              buffer,
+              size: buffer.length
+            };
           }
 
           if (!file) {

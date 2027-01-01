@@ -237,3 +237,14 @@ test('codec rejects invalid JSON, invalid UTF-8, and oversized decompressed data
     error => error instanceof InvalidAnalysisCacheValueError
   );
 });
+
+test('codec reuses verified immutable dictionary ID across repeated encodes (#471)', async t => {
+  const manager = await managerFromBytes(t, ACTIVE_DICTIONARY);
+  const codec = createAnalysisCacheCodec({ dictionaryManager: manager });
+  const a = await codec.encode(largeAnalysis('first'));
+  const b = await codec.encode(largeAnalysis('second'));
+  assert.equal(getEnvelopeDictionaryId(a), manager.currentDictionaryId);
+  assert.equal(getEnvelopeDictionaryId(b), manager.currentDictionaryId);
+  assert.equal((await codec.decode(a)).aiReports['gemini-3-flash-preview'].summary, 'first report');
+  assert.equal((await codec.decode(b)).aiReports['gemini-3-flash-preview'].summary, 'second report');
+});

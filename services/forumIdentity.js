@@ -86,7 +86,7 @@ export async function resolveForumIdentityFromCookies(cookies, clientIp) {
     return null;
   }
 
-  const cacheKey = cacheKeyFor(xfSession || xfUser, clientIp);
+  const cacheKey = cacheKeyFor(`${xfSession || ''}|${xfUser || ''}`, clientIp);
   const cached = readCachedIdentity(cacheKey);
   if (cached !== undefined) return cached;
 

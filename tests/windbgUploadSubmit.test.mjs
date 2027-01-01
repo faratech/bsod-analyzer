@@ -456,3 +456,34 @@ test('the upload cap gate lets an adoptable late job through at the cap (#338, #
   assert.equal(runGate(gate, { 'x-file-hash': hash(1) }).passed, true, 'its late job is waiting to be adopted');
   slow.resolve({ job_id: 'x' });
 });
+
+test('shared KV adapter lets a second instance adopt late jobs and enforce unconfirmed holds (#454)', async () => {
+  const backing = new Map();
+  const shared = {
+    async get(k) { return backing.has(k) ? JSON.parse(backing.get(k)) : null; },
+    async set(k, v) { backing.set(k, JSON.stringify(v)); return true; },
+    async del(k) { backing.delete(k); return true; },
+    async take(k) {
+      if (!backing.has(k)) return null;
+      const val = JSON.parse(backing.get(k));
+      backing.delete(k);
+      return val;
+    }
+  };
+  let clock = 1_000_000;
+  const a = createWinDbgUploadSubmitter({ responseBudgetMs: 10, retainMs: 60_000, isUnconfirmedFailure: unconfirmed, now: () => clock, shared });
+  const b = createWinDbgUploadSubmitter({ responseBudgetMs: 10, retainMs: 60_000, isUnconfirmedFailure: unconfirmed, now: () => clock, shared });
+
+  // Late job finishes on instance A, then instance B adopts it without resubmitting.
+  const slow = deferred();
+  assert.deepEqual(await a.submitWithinBudget(hash(7), () => slow.promise), { outcome: 'timeout' });
+  slow.resolve({ job_id: 'job-adopted-cross' });
+  await delay(10);
+  const adopted = await b.submitWithinBudget(hash(7), async () => { throw new Error('must not resubmit'); });
+  assert.deepEqual(adopted, { outcome: 'submitted', result: { job_id: 'job-adopted-cross' }, reused: true });
+
+  // Unconfirmed hold recorded on instance A is respected by instance B.
+  await a.submitWithinBudget(hash(8), async () => { throw ambiguousError(); }).catch(() => {});
+  await delay(5);
+  assert.deepEqual(await b.submitWithinBudget(hash(8), async () => { throw new Error('must not resubmit'); }), { outcome: 'unconfirmed' });
+});

@@ -1,11 +1,24 @@
 import path from 'path';
 import { defineConfig, loadEnv } from 'vite';
-import { config } from './config.js';
+import { config } from './config.ts';
+
+function resolveBuildTimeMs(): number {
+    const raw = process.env.BUILD_TIMESTAMP || process.env.SOURCE_DATE_EPOCH;
+    if (raw) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed > 0) {
+            // Values < 1e12 are Unix seconds (e.g. SOURCE_DATE_EPOCH); >= 1e12 are milliseconds.
+            return parsed >= 1e12 ? parsed : parsed * 1000;
+        }
+    }
+    return Date.now();
+}
 
 export default defineConfig(({ mode }) => {
     loadEnv(mode, '.', '');
-    const buildTimestamp = Math.floor(Date.now() / 1000); // Unix timestamp
-    const now = new Date();
+    const buildTimeMs = resolveBuildTimeMs();
+    const buildTimestamp = Math.floor(buildTimeMs / 1000); // Unix timestamp
+    const now = new Date(buildTimeMs);
     const buildVersion = `v${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(now.getUTCDate()).padStart(2, '0')}-${String(now.getUTCHours()).padStart(2, '0')}${String(now.getUTCMinutes()).padStart(2, '0')}`;
 
     // Cache-bust favicon, icons, and manifest references
@@ -31,7 +44,7 @@ export default defineConfig(({ mode }) => {
       },
       resolve: {
         alias: {
-          '@': path.resolve(__dirname, '.'),
+          '@': path.resolve(import.meta.dirname, '.'),
         }
       },
       build: {
@@ -140,11 +153,22 @@ export default defineConfig(({ mode }) => {
                 `    event.respondWith(`,
                 `      fetch(event.request)`,
                 `        .then((res) => {`,
-                `          const clone = res.clone();`,
-                `          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));`,
+                `          if (res.ok && res.type === 'basic') {`,
+                `            const clone = res.clone();`,
+                `            event.waitUntil(`,
+                `              caches.open(CACHE_NAME)`,
+                `                .then((c) => c.put(event.request, clone))`,
+                `                .catch(() => {})`,
+                `            );`,
+                `          }`,
                 `          return res;`,
                 `        })`,
-                `        .catch(() => caches.match(event.request))`,
+                `        .catch(() =>`,
+                `          caches.match(event.request)`,
+                `            .then((hit) => hit || caches.match('/'))`,
+                `            .catch(() => undefined)`,
+                `            .then((hit) => hit || Response.error())`,
+                `        )`,
                 `    );`,
                 `  }`,
                 `});`,

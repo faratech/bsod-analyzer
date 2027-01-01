@@ -239,7 +239,7 @@ const app = createFastifyCompatApp({
   compression: {
     enabled: true,
     threshold: 1024,
-    forceThreshold: 0,
+    forceThreshold: 512,
     forceEncoding: req => isFromCloudflare(req) ? 'zstd' : null
   }
 });
@@ -666,12 +666,18 @@ function markWinDbgJob(sessionId, uid, upstreamJobId, dumpType, fileSizeBytes) {
 // Submits still running after their 504 hold the dump in memory, so they
 // count against the same per-instance cap as the route slots (issue #314).
 const WINDBG_UPLOAD_MAX_CONCURRENT = 2;
+const sharedUploadSubmitKv = sharedCounters.configured ? sharedCounters.kvStore('upload-submit') : null;
+const sharedExternalSubmitKv = sharedCounters.configured ? sharedCounters.kvStore('ext-submit') : null;
+const sharedExternalReuseKv = sharedCounters.configured ? sharedCounters.kvStore('ext-reuse') : null;
+const sharedExternalJobKv = sharedCounters.configured ? sharedCounters.kvStore('ext-job') : null;
+
 const windbgUploadSubmitter = createWinDbgUploadSubmitter({
   responseBudgetMs: WINDBG_UPLOAD_RESPONSE_BUDGET_MS,
   retainMs: OWNERSHIP_EXPIRY,
   maxInFlight: WINDBG_UPLOAD_MAX_CONCURRENT,
   // An ambiguous submit failure holds the dump for the window (issue #328).
   isUnconfirmedFailure: isUnconfirmedSubmitFailure,
+  shared: sharedUploadSubmitKv,
   onLateResult: (uid, result) => log.warn('windbg.upload.late_job', {
     uid: uid.substring(0, 12),
     jobId: String(result?.job_id || '').slice(0, 100)
@@ -693,6 +699,7 @@ const EXTERNAL_ANALYZE_MAX_CONCURRENT = 2;
 const externalDumpSubmitter = createExternalWinDbgSubmitter({
   responseBudgetMs: WINDBG_UPLOAD_RESPONSE_BUDGET_MS,
   maxInFlight: EXTERNAL_ANALYZE_MAX_CONCURRENT,
+  shared: sharedExternalSubmitKv,
   onLateResult: (fileHash, result) => log.warn('analyze.late_job', {
     fileHash: fileHash.substring(0, 12),
     upstreamJobId: String(result?.upstreamJobId || '').slice(0, 100)
@@ -705,7 +712,8 @@ const externalDumpSubmitter = createExternalWinDbgSubmitter({
 const submitExternalDump = createExternalWinDbgSubmit({
   submitter: externalDumpSubmitter,
   recent: recentExternalSubmissions,
-  ttlMs: EXTERNAL_JOB_UID_LIFETIME_MS
+  ttlMs: EXTERNAL_JOB_UID_LIFETIME_MS,
+  shared: sharedExternalReuseKv
 });
 
 // Resolves the upstream WinDBG job for a poll/download: from the signed handle
@@ -870,7 +878,7 @@ function recordOpenAIFreeAttempt(responseOrError) {
   return usage;
 }
 
-let openaiUsageApi = { attemptedAt: 0, used: null };
+let openaiUsageApi = { attemptedAt: 0, day: '', used: null };
 
 // Org-wide incentive-tier tokens used today via the Usage API. Returns null
 // when unavailable (no admin key, API error, throttled) so callers fall back
@@ -878,14 +886,19 @@ let openaiUsageApi = { attemptedAt: 0, used: null };
 async function fetchOpenAIIncentiveTokensUsed() {
   if (!OPENAI_ADMIN_KEY) return null;
   const now = Date.now();
-  if (now - openaiUsageApi.attemptedAt < 5 * 60 * 1000) return openaiUsageApi.used;
+  const refreshStart = new Date(now);
+  const refreshDay = refreshStart.toISOString().slice(0, 10);
+  if (now - openaiUsageApi.attemptedAt < 5 * 60 * 1000 && openaiUsageApi.day === refreshDay) {
+    return openaiUsageApi.used;
+  }
   openaiUsageApi.attemptedAt = now;
+  openaiUsageApi.day = refreshDay;
   // Local spend from here on is not in the total this read returns.
   const localAtRefresh = openAIFreeBudget.localUsed();
 
   try {
     const startSeconds = Math.floor(Date.UTC(
-      new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate()
+      refreshStart.getUTCFullYear(), refreshStart.getUTCMonth(), refreshStart.getUTCDate()
     ) / 1000);
     const url = `${OPENAI_BASE_URL.replace(/\/+$/, '')}/organization/usage/completions`
       + `?start_time=${startSeconds}&bucket_width=1d&group_by[]=service_tier`;
@@ -908,9 +921,10 @@ async function fetchOpenAIIncentiveTokensUsed() {
         used += Number(bucket?.input_tokens ?? 0) + Number(bucket?.output_tokens ?? 0);
       }
     }
-    openaiUsageApi = { attemptedAt: now, used: Number.isFinite(used) ? used : null };
-    openAIFreeBudget.setOrgUsage(openaiUsageApi.used, localAtRefresh);
-    return openaiUsageApi.used;
+    const total = Number.isFinite(used) ? used : null;
+    openaiUsageApi = { attemptedAt: now, day: refreshDay, used: total };
+    openAIFreeBudget.setOrgUsage(total, localAtRefresh, refreshDay);
+    return total;
   } catch (error) {
     log.warn('ai.openai.free.usage_api_failed', { message: error.message?.slice(0, 120) });
     openaiUsageApi.used = null;
@@ -1464,6 +1478,7 @@ const STATIC_ROOT = path.join(__dirname, 'dist');
 app.use(staticMiddleware(STATIC_ROOT, {
   maxAge: '1y',
   skipExtensions: ['.html'],
+  preload: process.env.NODE_ENV === 'production',
   etag: true,
   lastModified: true,
   setHeaders: (res, filePath) => {
@@ -2547,7 +2562,8 @@ app.post('/api/gemini/generateContent', requireSession, geminiLimiter, geminiCon
         serverPrompt = buildServerWinDbgPrompt({
           analysisSignalText: evidence.analysisSignalText,
           dumpType: evidence.dumpType || facts.dumpType,
-          fileSize: facts.fileSize
+          fileSize: facts.fileSize,
+          maxPromptChars: AI_MAX_PROMPT_CHARS
         });
         estimatedInputTokens = Math.ceil(serverPrompt.length / 4);
       }
@@ -2666,7 +2682,9 @@ app.post('/api/gemini/generateContent', requireSession, geminiLimiter, geminiCon
     let promptForModel = serverPrompt;
     if (validation.promptType === 'windbg') {
       const priorContext = await priorContextFor(extractPromptSignal(serverPrompt));
-      if (priorContext) promptForModel = `${serverPrompt}\n\n${priorContext}`;
+      if (priorContext && serverPrompt.length + priorContext.length + 2 <= AI_MAX_PROMPT_CHARS) {
+        promptForModel = `${serverPrompt}\n\n${priorContext}`;
+      }
     }
 
     const response = await generateAIContent({
@@ -2950,21 +2968,24 @@ app.post('/api/cache/check', cacheLimiter, requireSession, defaultJsonParser, as
   }
 });
 
-// Upload dump file to WinDBG server
-app.post('/api/windbg/upload', rejectLargeBody(MAX_UPLOAD_REQUEST_SIZE), requireSession, windbgUploadCapGate, windbgUploadLimiter, windbgUploadSessionLimiter, windbgUploadConcurrency, requireDataUseTerms, upload.single('file'), async (req, res) => {
-  try {
-    // Deep WinDBG kernel-dump analysis is a Premium Supporters feature. Non-premium
-    // tiers (anonymous + logged-in members) fall back client-side to the local
-    // parser + Gemini analysis path, so a 403 here is expected, not an error. Only
-    // enforced when the upgrade is live; otherwise WinDBG works for everyone as before.
-    if (WF_SSO_ENABLED && (req.tier || 'anon') !== 'premium') {
-      return res.status(403).json({
-        success: false,
-        error: 'Deep WinDBG analysis is a WindowsForum Premium Supporters feature.',
-        code: 'PREMIUM_REQUIRED'
-      });
-    }
+// Deep WinDBG kernel-dump analysis is a Premium Supporters feature. Non-premium
+// tiers (anonymous + logged-in members) fall back client-side to the local
+// parser + Gemini analysis path, so a 403 here is expected, not an error. Only
+// enforced when the upgrade is live; checked before upload limiters (#465).
+function requirePremiumWinDbg(req, res, next) {
+  if (WF_SSO_ENABLED && (req.tier || 'anon') !== 'premium') {
+    return res.status(403).json({
+      success: false,
+      error: 'Deep WinDBG analysis is a WindowsForum Premium Supporters feature.',
+      code: 'PREMIUM_REQUIRED'
+    });
+  }
+  next();
+}
 
+// Upload dump file to WinDBG server
+app.post('/api/windbg/upload', rejectLargeBody(MAX_UPLOAD_REQUEST_SIZE), requireSession, requirePremiumWinDbg, requireDataUseTerms, windbgUploadCapGate, windbgUploadLimiter, windbgUploadSessionLimiter, windbgUploadConcurrency, upload.single('file'), async (req, res) => {
+  try {
     if (!req.file) {
       return res.status(400).json({
         success: false,
@@ -2987,19 +3008,6 @@ app.post('/api/windbg/upload', rejectLargeBody(MAX_UPLOAD_REQUEST_SIZE), require
       return res.status(400).json({
         success: false,
         error: validation.error
-      });
-    }
-
-    // The WinDBG server rejects uploads above its own 128 MB cap; failing here
-    // gives a clear size-specific 413 instead of flattening the upstream 413
-    // into a retry-inviting 502 later.
-    const WINDBG_UPSTREAM_MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
-    if (fileBuffer.length > WINDBG_UPSTREAM_MAX_UPLOAD_BYTES) {
-      return res.status(413).json({
-        success: false,
-        error: `Dump exceeds the ${Math.floor(WINDBG_UPSTREAM_MAX_UPLOAD_BYTES / (1024 * 1024))} MB limit of the analysis service`,
-        code: 'WINDBG_FILE_TOO_LARGE',
-        max: WINDBG_UPSTREAM_MAX_UPLOAD_BYTES
       });
     }
 
@@ -3291,7 +3299,7 @@ app.post('/api/extract-archive', rejectLargeBody(MAX_RAW_FILE_SIZE + 1024 * 1024
       });
     }
 
-    const buffer = req.file.buffer;
+    let buffer = req.file.buffer;
     const fileName = sanitizeUploadFileName(req.file.originalname || 'archive');
     const validation = validateUploadedBuffer(buffer, fileName, { allowArchives: true });
     if (!validation.valid) {
@@ -3312,6 +3320,9 @@ app.post('/api/extract-archive', rejectLargeBody(MAX_RAW_FILE_SIZE + 1024 * 1024
     console.log(`[Archive] Extracting ${archiveType} archive: ${fileName} (${buffer.length} bytes)`);
 
     const extractedDumps = await extractDumpsFromArchive(buffer, fileName, archiveType);
+    // Release the uploaded archive buffer before building the output ZIP (#446).
+    req.file.buffer = null;
+    buffer = null;
     const totalExtractedSize = extractedDumps.reduce((sum, dump) => sum + dump.buffer.length, 0);
     if (totalExtractedSize > MAX_EXTRACTED_ARCHIVE_SIZE) {
       return res.status(400).json({
@@ -3333,10 +3344,6 @@ app.post('/api/extract-archive', rejectLargeBody(MAX_RAW_FILE_SIZE + 1024 * 1024
     for (const dump of extractedDumps) {
       outputZip.file(dump.sourcePath || dump.fileName, dump.buffer, { compression: 'STORE' });
     }
-    const zipBuffer = await outputZip.generateAsync({
-      type: 'nodebuffer',
-      compression: 'STORE'
-    });
 
     res.set({
       'Content-Type': 'application/zip',
@@ -3344,7 +3351,24 @@ app.post('/api/extract-archive', rejectLargeBody(MAX_RAW_FILE_SIZE + 1024 * 1024
       'X-Archive-Type': archiveType,
       'X-Original-Archive': encodeURIComponent(fileName)
     });
-    res.send(zipBuffer);
+    const zipStream = outputZip.generateNodeStream({
+      type: 'nodebuffer',
+      streamFiles: true,
+      compression: 'STORE'
+    });
+    await new Promise((resolve, reject) => {
+      res.once('close', () => { zipStream.destroy?.(); resolve(); });
+      res.once('finish', resolve);
+      zipStream.on('error', err => {
+        if (res.headersSent) {
+          res.destroy();
+          resolve();
+        } else {
+          reject(err);
+        }
+      });
+      zipStream.pipe(res);
+    });
   } catch (error) {
     console.error('[Archive] Extraction error:', error);
     // Infrastructure failures (ENOSPC/EIO on tmp, missing 7z/bsdtar binary) are
@@ -3497,7 +3521,7 @@ async function generateAIReportFromWinDBG(fileName, dumpType, fileSize, windbgAn
   const structuredSignal = typeof options.analysisSignalText === 'string'
     ? options.analysisSignalText.trim()
     : '';
-  const analysisForPrompt = structuredSignal || extractCrashSignal(windbgAnalysis);
+  let analysisForPrompt = structuredSignal || extractCrashSignal(windbgAnalysis);
   const promptSource = structuredSignal ? 'structured JSON' : 'raw excerpt';
   console.log(`[API/AI] WinDBG AI evidence (${promptSource}): ${windbgAnalysis.length} -> ${analysisForPrompt.length} chars`);
 
@@ -3506,17 +3530,34 @@ async function generateAIReportFromWinDBG(fileName, dumpType, fileSize, windbgAn
   // the tail so provider-side prefix caching can be reused across analyses.
   // The caller-supplied name (a forum attachment name) stays out of the prompt:
   // this report is written to the shared per-file cache entry (issue #145).
-  const evidence = buildWinDbgEvidence({
+  let evidence = buildWinDbgEvidence({
     fileName: SERVER_PROMPT_FILE_NAME,
     dumpType,
     fileSize,
     analysisForPrompt,
     structured: Boolean(structuredSignal)
   });
+  let prompt = wrapWithEvidence(WINDBG_PREFIX, evidence);
+  // Enforce AI_MAX_PROMPT_CHARS even when structuredSignal is supplied (#452).
+  if (prompt.length > AI_MAX_PROMPT_CHARS) {
+    const excess = prompt.length - AI_MAX_PROMPT_CHARS;
+    analysisForPrompt = analysisForPrompt.slice(0, Math.max(0, analysisForPrompt.length - excess));
+    evidence = buildWinDbgEvidence({
+      fileName: SERVER_PROMPT_FILE_NAME,
+      dumpType,
+      fileSize,
+      analysisForPrompt,
+      structured: Boolean(structuredSignal)
+    });
+    prompt = wrapWithEvidence(WINDBG_PREFIX, evidence);
+    if (prompt.length > AI_MAX_PROMPT_CHARS) prompt = prompt.slice(0, AI_MAX_PROMPT_CHARS);
+  }
   const priorContext = await priorContextFor(options.structured?.bugcheck?.code || options.structured?.crash?.imageName
     ? { bugcheckCode: options.structured?.bugcheck?.code, imageName: options.structured?.crash?.imageName }
     : extractPromptSignal(evidence));
-  const prompt = wrapWithEvidence(WINDBG_PREFIX, priorContext ? `${evidence}\n\n${priorContext}` : evidence);
+  if (priorContext && prompt.length + priorContext.length + 2 <= AI_MAX_PROMPT_CHARS) {
+    prompt = `${prompt}\n\n${priorContext}`;
+  }
 
   try {
     const response = await generateAIContent({
@@ -3594,7 +3635,8 @@ const externalJobCodec = createExternalJobCodec({
 });
 const externalSubmissionReuse = createExternalSubmissionReuse({
   recent: recentExternalSubmissions,
-  codec: externalJobCodec
+  codec: externalJobCodec,
+  shared: sharedExternalReuseKv
 });
 // Report generation reached from a status poll runs inside the poll, after
 // the client may have gone (server/concurrency.js), so it takes its own slot
@@ -3624,7 +3666,15 @@ async function generateExternalReport(job, analysis, { deadline } = {}) {
   }
 }
 const externalJobResolver = createExternalJobResolver({
-  // One GET returns status and, once completed, the full analysis.
+  // Lightweight status poll (?view=status, #471); full result is fetched only
+  // once the job reaches 'completed'.
+  getUpstreamStatus: jobId => getWinDbgJob({
+    baseUrl: WINDBG_API_BASE_URL,
+    apiKey: WINDBG_API_KEY,
+    jobId,
+    statusOnly: true,
+    signal: timeoutSignal(WINDBG_STATUS_TIMEOUT_MS)
+  }),
   getUpstreamJob: jobId => getWinDbgJob({
     baseUrl: WINDBG_API_BASE_URL,
     apiKey: WINDBG_API_KEY,
@@ -3653,6 +3703,7 @@ const externalJobResolver = createExternalJobResolver({
   // Likewise a failure a fresh submission may fix: the resubmission starts a
   // new upstream job instead of getting the failed uid back (issue #329).
   onFailed: job => externalSubmissionReuse.forget(job),
+  sharedState: sharedExternalJobKv,
   deadlineMs: EXTERNAL_JOB_DEADLINE_SECONDS * 1000,
   resultTtlMs: EXTERNAL_JOB_TTL_MS,
   logger: log
@@ -3687,6 +3738,39 @@ function detectDumpType(fileBuffer) {
   return 'minidump';
 }
 
+// Read a single JSZip entry with live inflated-byte counting so a lying
+// central-directory header cannot exhaust memory (#446).
+function readZipEntryBounded(file, maxEntryBytes) {
+  return new Promise((resolve, reject) => {
+    const stream = file.nodeStream('nodebuffer');
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      stream.destroy?.();
+      reject(err);
+    };
+    stream.on('data', chunk => {
+      if (settled) return;
+      bytes += chunk.length;
+      if (bytes > maxEntryBytes) {
+        fail(new Error(`ZIP extraction size exceeds ${(MAX_EXTRACTED_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)}MB.`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, bytes));
+    });
+    stream.on('error', fail);
+  });
+}
+
 // Extract dump files from ZIP archive
 async function extractDumpsFromZip(zipBuffer, originalName) {
   const results = [];
@@ -3696,35 +3780,31 @@ async function extractDumpsFromZip(zipBuffer, originalName) {
     let fileCount = 0;
     let totalExtractedSize = 0;
 
-    for (const [path, file] of Object.entries(zip.files)) {
+    for (const [entryPath, file] of Object.entries(zip.files)) {
       if (file.dir) continue;
       fileCount++;
       if (fileCount > MAX_ARCHIVE_FILE_COUNT) {
         throw new Error(`ZIP contains too many files. Maximum is ${MAX_ARCHIVE_FILE_COUNT}.`);
       }
-      if (!validatePathEntry(path)) {
+      if (!validatePathEntry(entryPath)) {
         throw new Error('ZIP contains an unsafe path');
       }
 
-      const lowerPath = path.toLowerCase();
+      const lowerPath = entryPath.toLowerCase();
       const isDump = DUMP_EXTENSIONS.some(ext => lowerPath.endsWith(ext));
 
       if (isDump) {
         const listedSize = file._data?.uncompressedSize;
-        if (Number.isFinite(listedSize)) {
-          totalExtractedSize += listedSize;
-          if (totalExtractedSize > MAX_EXTRACTED_ARCHIVE_SIZE) {
-            throw new Error(`ZIP extraction size exceeds ${(MAX_EXTRACTED_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)}MB.`);
-          }
+        if (Number.isFinite(listedSize) && (listedSize > MAX_RAW_FILE_SIZE || totalExtractedSize + listedSize > MAX_EXTRACTED_ARCHIVE_SIZE)) {
+          throw new Error(`ZIP extraction size exceeds ${(MAX_EXTRACTED_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)}MB.`);
         }
-        const content = await file.async('nodebuffer');
-        if (!Number.isFinite(listedSize)) {
-          totalExtractedSize += content.length;
-        }
+        const entryMaxBytes = Math.min(MAX_RAW_FILE_SIZE, MAX_EXTRACTED_ARCHIVE_SIZE - totalExtractedSize);
+        const content = await readZipEntryBounded(file, entryMaxBytes);
+        totalExtractedSize += content.length;
         if (totalExtractedSize > MAX_EXTRACTED_ARCHIVE_SIZE) {
           throw new Error(`ZIP extraction size exceeds ${(MAX_EXTRACTED_ARCHIVE_SIZE / 1024 / 1024).toFixed(0)}MB.`);
         }
-        const fileName = sanitizeUploadFileName(path.split('/').pop());
+        const fileName = sanitizeUploadFileName(entryPath.split('/').pop());
         // /api/analyze re-validates the chosen dump (32-bit refused there).
         const validation = validateUploadedBuffer(content, fileName, { allowArchives: false, allow32BitKernelDumps: true });
         if (!validation.valid) {
@@ -3732,7 +3812,7 @@ async function extractDumpsFromZip(zipBuffer, originalName) {
         }
         results.push({
           fileName,
-          sourcePath: path,
+          sourcePath: entryPath,
           buffer: content,
           originalZip: originalName
         });
@@ -3887,7 +3967,7 @@ app.post('/api/analyze', requireApiKey, externalAnalyzeSubmitLimiter, rejectLarg
     // dump again while it is still being analyzed: hand back a uid for the
     // same upstream job, carrying this submission's file metadata (#330).
     const submissionMeta = { fileName, fileSize, dumpType, originalZip };
-    const reusedUid = externalSubmissionReuse.lookup(fileHash, submissionMeta);
+    const reusedUid = await externalSubmissionReuse.lookupAsync(fileHash, submissionMeta);
     if (reusedUid) {
       log.info('analyze.job_reused', { fileHash: fileHash.substring(0, 12) });
       return res.status(202).json(acceptedExternalJob(reusedUid, 'processing'));
@@ -4173,16 +4253,27 @@ app.use((req, res) => {
   }
 
   // Production (in-memory): the route's prerendered HTML when present, else the
-  // client-rendered shell for dynamic/unknown routes. If-None-Match gets a 304
-  // so navigations cost ~200 bytes when the document is unchanged, while a new
-  // deploy always delivers fresh markup for hydration.
-  // Selection and validators live in server/htmlDocuments.js (issue #264).
-  const document = htmlDocuments.resolve(pathname, req.headers['if-none-match']);
+  // client-rendered shell for dynamic/unknown routes. Documents are
+  // pre-compressed at startup (zstd/br/gzip) with weak ETags and RFC 9110
+  // If-None-Match validation (server/htmlDocuments.js, issues #264, #448, #467).
+  const document = htmlDocuments.resolve(pathname, req.headers['if-none-match'], {
+    acceptEncoding: req.headers['accept-encoding'],
+    forceEncoding: isFromCloudflare(req) ? 'zstd' : null
+  });
   // A missing build has no ETags — setting an undefined header throws
   // ERR_HTTP_INVALID_HEADER_VALUE and would turn the "Build not found" page
   // into a 500.
   if (document.etag) res.setHeader('ETag', document.etag);
-  if (document.status === 304) return res.status(304).end();
+  if (document.status === 304) {
+    res.setHeader('Vary', 'Accept-Encoding');
+    return res.status(304).end();
+  }
+  if (document.encoding && document.body) {
+    res.setHeader('Content-Encoding', document.encoding);
+    res.setHeader('Content-Length', String(document.body.length));
+    res.setHeader('Vary', 'Accept-Encoding');
+    return res.end(document.body);
+  }
   res.send(document.html);
 });
 

@@ -172,12 +172,31 @@ export function registerBsodAiRoutes(app, deps) {
     // The refund cap stops failures from being farmed; when no provider ran at all
     // there is nothing to farm, so that refund is uncapped.
     // `tight`: an unusable model answer ran the provider, so it gets a smaller cap.
+    // Returns true when the visitor's quota reservation was refunded (or none
+    // was held), so error messages only claim "not counted" when true (#465).
     const refund = async ({ uncapped = false, tight = false } = {}) => {
-      for (const [held, cost, win] of [[reservation, estimate, windowSeconds], [globalReservation, 0, 24 * 60 * 60]]) {
+      let userRefunded = true;
+      for (const [held, cost, win, isUser] of [
+        [reservation, estimate, windowSeconds, true],
+        [globalReservation, 0, 24 * 60 * 60, false]
+      ]) {
         if (!held?.allowed) continue;
         const cap = uncapped || win > windowSeconds ? 1_000_000 : tight ? Math.max(2, Math.floor(limits.requests / 4)) : refundCap;
-        try { await quotaLedger.refund(held, { requestCost: 1, tokenCost: cost, refundCap: cap, windowSeconds: win }); } catch (error) { log.warn('bsod_ai.refund_failed', { message: String(error?.message).slice(0, 120) }); }
+        try {
+          const outcome = await quotaLedger.refund(held, {
+            requestCost: 1,
+            tokenCost: cost,
+            refundCap: cap,
+            baseRequestLimit: limits.requests,
+            windowSeconds: win
+          });
+          if (isUser && !outcome?.refunded) userRefunded = false;
+        } catch (error) {
+          if (isUser) userRefunded = false;
+          log.warn('bsod_ai.refund_failed', { message: String(error?.message).slice(0, 120) });
+        }
       }
+      return userRefunded;
     };
 
     // The streaming answer. The model's first line says whether the question is on
@@ -204,10 +223,13 @@ export function registerBsodAiRoutes(app, deps) {
         }
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
+      let sentChars = 0;
       const onDelta = piece => {
         for (const event of answer.push(piece)) {
-          if (event.type === 'text') write('delta', { text: event.text });
-          else if (event.type === 'stop') { stoppedByUs = true; controller.abort(); }
+          if (event.type === 'text') {
+            sentChars += event.text.length;
+            write('delta', { text: event.text });
+          } else if (event.type === 'stop') { stoppedByUs = true; controller.abort(); }
         }
       };
 
@@ -222,6 +244,16 @@ export function registerBsodAiRoutes(app, deps) {
         // Stopping the provider ourselves (off topic, long enough, the visitor left) is not a failure.
         if (!stoppedByUs && !clientGone) {
           if (!sending) throw error;
+          // Partial text already reached the visitor so the request stays
+          // charged, but settle the token estimate to release unused pessimistic
+          // headroom (#465).
+          const reported = (error?.usageMetadata?.promptTokenCount ?? 0) + (error?.usageMetadata?.candidatesTokenCount ?? 0);
+          const settledTokens = reported > 0
+            ? reported
+            : Math.min(estimate, Math.ceil((Buffer.byteLength(SYSTEM_INSTRUCTION_STREAM) + Buffer.byteLength(contents) + sentChars) / 4));
+          if (settledTokens !== estimate) {
+            await quotaLedger.commit(reservation, { tokenDelta: settledTokens - estimate }).catch(() => {});
+          }
           log.warn('bsod_ai.stream_error', { code: error?.code, message: String(error?.message || '').slice(0, 140) });
           write('error', { code: 'BSOD_AI_FAILED', error: 'BSOD AI stopped mid-answer. Try again.' });
           return res.end();
@@ -237,8 +269,8 @@ export function registerBsodAiRoutes(app, deps) {
       for (const event of result.events) if (event.type === 'text') write('delta', { text: event.text });
       if (!result.valid) {
         log.warn('bsod_ai.invalid_answer', { reason: 'no_topic_line', sessionId: String(req.sessionId).slice(0, 10) });
-        await refund({ tight: true });
-        return confused(res);
+        const refunded = await refund({ tight: true });
+        return confused(res, { charged: !refunded });
       }
       if (!result.onTopic) {
         strikes.add([keys[0]], 1);
@@ -246,8 +278,8 @@ export function registerBsodAiRoutes(app, deps) {
       }
       if (!sending && !result.answer) {
         // Nothing usable came out: a reply that was all leak, or empty.
-        if (!result.leak) await refund({ tight: true });
-        return confused(res, { charged: result.leak });
+        const refunded = result.leak ? false : await refund({ tight: true });
+        return confused(res, { charged: !refunded });
       }
       log.info('bsod_ai.answered', {
         sessionId: String(req.sessionId).slice(0, 10), tier, verified: caseFile.verified, unsafe: result.unsafe, streamed: true,
@@ -323,9 +355,10 @@ export function registerBsodAiRoutes(app, deps) {
       if (!parsed.valid) {
         log.warn('bsod_ai.invalid_answer', { reason: parsed.reason, sessionId: String(req.sessionId).slice(0, 10) });
         // A reply that tries to leak the rules is an attack signal, not a glitch: it is charged and struck.
+        let refunded = false;
         if (parsed.reason === 'leak') strikes.add([keys[0]], 2);
-        else await refund({ tight: true });
-        return confused(res, { charged: parsed.reason === 'leak' });
+        else refunded = await refund({ tight: true });
+        return confused(res, { charged: !refunded });
       }
       if (!parsed.onTopic) {
         strikes.add([keys[0]], 1);
@@ -338,13 +371,25 @@ export function registerBsodAiRoutes(app, deps) {
       });
       return res.json({ success: true, answer: parsed.answer, evidence: parsed.evidence, remaining: Math.max(0, limits.requests - reservation.requests), model: MODEL });
     } catch (error) {
-      await refund({ uncapped: error?.code === 'BSOD_AI_NO_FREE_CAPACITY' });
+      const refunded = await refund({ uncapped: error?.code === 'BSOD_AI_NO_FREE_CAPACITY' });
       if (error?.code === 'BSOD_AI_NO_FREE_CAPACITY') {
-        return res.status(503).json({ success: false, code: 'BSOD_AI_RESTING', error: 'BSOD AI is resting. It is out of free capacity right now. Your question was not counted.' });
+        return res.status(503).json({
+          success: false,
+          code: 'BSOD_AI_RESTING',
+          error: refunded
+            ? 'BSOD AI is resting. It is out of free capacity right now. Your question was not counted.'
+            : 'BSOD AI is resting. It is out of free capacity right now.'
+        });
       }
       log.warn('bsod_ai.error', { code: error?.code, status: error?.status, message: String(error?.message || '').slice(0, 140) });
       const timeout = error?.code === 'AI_TIMEOUT' || /timed out/i.test(error?.message || '');
-      return res.status(timeout ? 504 : 502).json({ success: false, code: 'BSOD_AI_FAILED', error: 'BSOD AI could not answer. Your question was not counted. Try again.' });
+      return res.status(timeout ? 504 : 502).json({
+        success: false,
+        code: 'BSOD_AI_FAILED',
+        error: refunded
+          ? 'BSOD AI could not answer. Your question was not counted. Try again.'
+          : 'BSOD AI could not answer. Try again.'
+      });
     } finally {
       inFlight.delete(req.sessionId);
     }

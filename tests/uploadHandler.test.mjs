@@ -76,3 +76,59 @@ test('upload.single keeps a trailing field delivered in a later read than the en
     assert.deepEqual(JSON.parse(out), { uid: UID, size: 200000 }, `h2c last ${lastLen} bytes delayed`);
   }
 });
+
+test('upload.single runs fileFilter before part.toBuffer() and drains rejected streams (#470)', async (t) => {
+  const events = [];
+  const app = createFastifyCompatApp();
+  app.fastify.register(fastifyMultipart, { limits: { fileSize: 1024 * 1024, files: 1, fields: 10, parts: 15 } });
+  const upload = createUploadHandler({
+    limits: { fileSize: 1024 * 1024, files: 1 },
+    fileFilter: (_req, file, cb) => {
+      events.push(`filter:${file.originalname}`);
+      if (file.originalname.endsWith('.exe')) {
+        return cb(Object.assign(new Error('Unsupported file type'), { status: 400 }));
+      }
+      cb(null, true);
+    }
+  });
+  app.post('/up', (req, _res, next) => {
+    // Wrap parts() to observe whether toBuffer() is called on a rejected file.
+    const origParts = req.fastifyRequest.parts.bind(req.fastifyRequest);
+    req.fastifyRequest.parts = async function* wrappedParts(opts) {
+      for await (const part of origParts(opts)) {
+        if (part.type === 'file') {
+          const origToBuffer = part.toBuffer.bind(part);
+          part.toBuffer = async () => {
+            events.push(`toBuffer:${part.filename}`);
+            return origToBuffer();
+          };
+        }
+        yield part;
+      }
+    };
+    next();
+  }, upload.single('file'), (req, res) => {
+    res.json({ name: req.file?.originalname });
+  });
+  app.use((err, _req, res, _next) => res.status(err.status || 400).json({ error: err.message }));
+  t.after(() => app.fastify.close());
+
+  const badBody = Buffer.from([
+    `--${BOUNDARY}`,
+    'Content-Disposition: form-data; name="file"; filename="malware.exe"',
+    'Content-Type: application/octet-stream',
+    '',
+    'X'.repeat(4096),
+    `--${BOUNDARY}--`,
+    ''
+  ].join('\r\n'));
+
+  const res = await app.fastify.inject({
+    method: 'POST',
+    url: '/up',
+    headers: { 'content-type': `multipart/form-data; boundary=${BOUNDARY}` },
+    payload: badBody
+  });
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(events, ['filter:malware.exe'], 'rejected file was never buffered via toBuffer()');
+});

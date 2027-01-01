@@ -50,6 +50,9 @@ let cacheEnabled = false;
 let analysisCodec = null;
 let dictionaryManager = null;
 let lastDictionaryRegistration = 0;
+let lastDictionaryRegistrationAttempt = 0;
+let dictionaryRegistered = false;
+let cacheZstdWritesDesired = DEFAULT_CACHE_ZSTD_WRITES_ENABLED;
 let cacheZstdWritesEnabled = DEFAULT_CACHE_ZSTD_WRITES_ENABLED;
 
 // On/off switch for Upstash. REDIS_ENABLED (true/false) wins so a live service
@@ -255,6 +258,7 @@ async function registerCurrentDictionary({ force = false, ensurePresent = false 
     : cacheZstdRefreshMs;
   if (!force && sinceLastRegistration < minInterval) return true;
 
+  lastDictionaryRegistrationAttempt = now;
   const created = await analysisRedis.setNx(registryKey, current.bytes);
   if (!created && (force || sinceLastRegistration >= cacheZstdRefreshMs)) {
     const registered = await analysisRedis.get(registryKey);
@@ -276,6 +280,7 @@ async function registerCurrentDictionary({ force = false, ensurePresent = false 
     }
   }
   lastDictionaryRegistration = now;
+  dictionaryRegistered = true;
   return true;
 }
 
@@ -298,12 +303,17 @@ export async function initCacheCompression({
       throw new TypeError(`${name} must be a non-negative number when provided`);
     }
   }
+  cacheZstdWritesDesired = writesEnabled;
   cacheZstdWritesEnabled = writesEnabled;
+  dictionaryRegistered = false;
+  lastDictionaryRegistration = 0;
+  lastDictionaryRegistrationAttempt = 0;
   cacheZstdFlushProbeMs = flushProbeMs ?? CACHE_ZSTD_FLUSH_PROBE_MS_DEFAULT;
   cacheZstdRefreshMs = refreshIntervalMs ?? CACHE_ZSTD_DICTIONARY_REFRESH_MS_DEFAULT;
 
   if (!isCacheEnabled()) {
     // No analysis cache to write to while Redis is off; never block startup.
+    cacheZstdWritesDesired = false;
     cacheZstdWritesEnabled = false;
     return false;
   }
@@ -338,6 +348,7 @@ export async function initCacheCompression({
     // rather than refusing to boot.
     analysisCodec = null;
     dictionaryManager = null;
+    cacheZstdWritesDesired = false;
     cacheZstdWritesEnabled = false;
     console.warn(`[Cache] Zstandard dictionary unavailable; uncompressed analysis cache only: ${error.message}`);
     return false;
@@ -345,12 +356,14 @@ export async function initCacheCompression({
 
   try {
     await registerCurrentDictionary({ force: true });
+    cacheZstdWritesEnabled = cacheZstdWritesDesired;
   } catch (error) {
     // Without a registered dictionary other instances could not decode our
-    // values, so publish uncompressed until a later write re-registers it.
-    if (cacheZstdWritesEnabled) {
+    // values, so publish uncompressed until a later write re-registers it (#471).
+    dictionaryRegistered = false;
+    if (cacheZstdWritesDesired) {
       cacheZstdWritesEnabled = false;
-      console.warn(`[Cache] Zstandard dictionary registry unavailable; writing uncompressed: ${error.message}`);
+      console.warn(`[Cache] Zstandard dictionary registry unavailable; writing uncompressed until retry succeeds: ${error.message}`);
     } else {
       console.warn(`[Cache] Zstandard dictionary registry unavailable in reader-only mode: ${error.message}`);
     }
@@ -533,11 +546,25 @@ export async function setCachedAnalysis(fileHash, data) {
       ...(data.windbgOutput !== undefined ? { windbgOutput: data.windbgOutput } : {}),
       ...(data.analysisSignalText !== undefined ? { analysisSignalText: data.analysisSignalText } : {}),
       ...(data.structured !== undefined ? { structured: data.structured } : {}),
+      ...(data.windbgDerived !== undefined ? { windbgDerived: Boolean(data.windbgDerived) } : {}),
       ...(data.aiReport !== undefined ? { aiReport: data.aiReport } : {}),
       ...(data.aiModel !== undefined ? { aiModel: data.aiModel } : {}),
       ...(modelReports !== undefined ? { aiReports: modelReports } : {}),
       timestamp: Date.now()
     };
+
+    // If compressed writes were desired at startup but dictionary registration
+    // failed transiently, retry registration periodically so compression turns
+    // back on once Redis recovers (#471).
+    if (analysisCodec && cacheZstdWritesDesired && !dictionaryRegistered
+        && Date.now() - lastDictionaryRegistrationAttempt >= cacheZstdFlushProbeMs) {
+      try {
+        await registerCurrentDictionary({ force: true });
+        cacheZstdWritesEnabled = true;
+      } catch {
+        cacheZstdWritesEnabled = false;
+      }
+    }
 
     const storedValue = await encodeAnalysisValue(cacheData);
     if (isZstdEnvelope(storedValue)) {

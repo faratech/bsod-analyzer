@@ -160,7 +160,7 @@
         "name": "nt",
         "status": "pdb symbols",
         "pdb_path": "C:\\Symbols\\ntkrnlmp.pdb\\ECE191A20CFF4465AE46DF96C22638451\\ntkrnlmp.pdb",
-        "source": "ModLoad+lm",
+        "source": "lm",
         "details": {
           "imagePath": "ntkrnlmp.exe",
           "imageName": "ntkrnlmp.exe",

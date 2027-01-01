@@ -39,15 +39,16 @@ if cur_tok + add_tok > tonumber(ARGV[4]) then return {0, 2, cur_req, cur_tok, re
 local opening = redis.call('EXISTS', KEYS[1]) == 0
 redis.call('INCRBY', KEYS[1], add_req)
 redis.call('INCRBY', KEYS[2], add_tok)
-if redis.call('TTL', KEYS[1]) < 1 then redis.call('EXPIRE', KEYS[1], ttl) end
-if redis.call('TTL', KEYS[2]) < 1 then redis.call('EXPIRE', KEYS[2], ttl) end
+if redis.call('PTTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ttl) end
+if redis.call('PTTL', KEYS[2]) < 0 then redis.call('EXPIRE', KEYS[2], ttl) end
 local win = redis.call('GET', KEYS[4])
 if opening or not win then
   if opening then redis.call('DEL', KEYS[3]) end
   win = ARGV[6]
   redis.call('SET', KEYS[4], win)
 end
-redis.call('PEXPIRE', KEYS[4], redis.call('PTTL', KEYS[1]))
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl > 0 then redis.call('PEXPIRE', KEYS[4], pttl) else redis.call('EXPIRE', KEYS[4], ttl) end
 return {1, 0, cur_req + add_req, cur_tok + add_tok, redis.call('TTL', KEYS[1]), win}
 `;
 
@@ -83,7 +84,7 @@ if cur_req > 0 then redis.call('INCRBY', KEYS[1], -math.min(cur_req, tonumber(AR
 if cur_tok > 0 then redis.call('INCRBY', KEYS[2], -math.min(cur_tok, tonumber(ARGV[2]))) end
 local left = redis.call('PTTL', KEYS[4])
 for i = 1, 3 do
-  if redis.call('TTL', KEYS[i]) < 1 then
+  if redis.call('PTTL', KEYS[i]) < 0 then
     if left > 0 then redis.call('PEXPIRE', KEYS[i], left) else redis.call('EXPIRE', KEYS[i], ARGV[4]) end
   end
 end
@@ -197,12 +198,60 @@ export function createSharedCounterStore({
     };
   }
 
+  // Optional shared key-value backing adapter on the same Upstash client
+  // (issue #454). Every operation fails open to null/false when unconfigured,
+  // cooling down, or on error so callers keep their local in-memory fallback.
+  function kvStore(namespace) {
+    const kvKey = key => `${KEY_PREFIX}kv:${namespace}:${counterId(key)}`;
+    const guarded = async fn => {
+      if (!client || now() < skipUntil) return undefined;
+      let timer;
+      try {
+        const stalled = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`shared kv call exceeded ${timeoutMs}ms`)), timeoutMs);
+        });
+        return await Promise.race([fn(), stalled]);
+      } catch (error) {
+        skipUntil = now() + cooldownMs;
+        onError(error);
+        return undefined;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    return {
+      async get(key) {
+        const raw = await guarded(() => client.get(kvKey(key)));
+        if (raw === undefined || raw === null) return null;
+        if (typeof raw === 'string') {
+          try { return JSON.parse(raw); } catch { return null; }
+        }
+        return raw;
+      },
+      async set(key, value, ttlMs) {
+        const ex = Math.max(1, Math.ceil((Number(ttlMs) || 60_000) / 1000));
+        const res = await guarded(() => client.set(kvKey(key), JSON.stringify(value), { ex }));
+        return res !== undefined;
+      },
+      async del(key) {
+        const res = await guarded(() => client.del(kvKey(key)));
+        return res !== undefined;
+      },
+      async take(key) {
+        const value = await this.get(key);
+        if (value !== null) await this.del(key);
+        return value;
+      }
+    };
+  }
+
   return {
     configured: Boolean(client),
     reserveQuota,
     adjustQuota,
     refundQuota,
-    rateLimitStore
+    rateLimitStore,
+    kvStore
   };
 }
 
@@ -247,7 +296,7 @@ export function createQuotaLedger({ shared = null, local = createSessionQuotaSto
       }
       // `window` identifies the counting window that admitted the scope, so a
       // settlement landing after it rolled over is skipped (issue #253).
-      entries.push({ key: scope.key, shared: Boolean(fromShared), window: result.window, result });
+      entries.push({ key: scope.key, shared: Boolean(fromShared), window: result.window, requestLimit: scope.requestLimit, result });
     }
     const tightest = entries.reduce((max, entry) => (entry.result.requests > max.requests ? entry.result : max), entries[0].result);
     return {
@@ -273,19 +322,30 @@ export function createQuotaLedger({ shared = null, local = createSessionQuotaSto
     }
   }
 
-  async function refund(reservation, { requestCost = 1, tokenCost, refundCap, windowSeconds }) {
+  async function refund(reservation, { requestCost = 1, tokenCost, refundCap, baseRequestLimit, windowSeconds }) {
+    const entries = reservation?.entries ?? [];
+    const baseLimit = Number.isFinite(baseRequestLimit) && baseRequestLimit > 0
+      ? baseRequestLimit
+      : entries.reduce((min, e) => (Number.isFinite(e.requestLimit) && e.requestLimit > 0 ? Math.min(min, e.requestLimit) : min), Infinity);
     const outcome = { refunded: true, refundsUsed: 0, refundCap };
-    for (const entry of reservation?.entries ?? []) {
+    for (const entry of entries) {
+      // Scale refundCap proportionally for wider scopes (e.g. a shared NAT IP
+      // scope carrying ADDRESS_ALLOWANCE * sessionLimit; issue #465).
+      const scale = Number.isFinite(baseLimit) && baseLimit > 0
+        && Number.isFinite(entry.requestLimit) && entry.requestLimit > baseLimit
+        ? Math.max(1, Math.round(entry.requestLimit / baseLimit))
+        : 1;
+      const scopeRefundCap = Math.min(1_000_000, Math.floor(refundCap * scale));
       // `tokenCost` is the reserved estimate; add what commit already moved
       // this scope by, so a refund after settlement (an invalid AI report)
       // releases the settled charge, not just the estimate (issue #199).
       const charged = Math.max(0, Math.ceil(Number(tokenCost) || 0) + (entry.committedTokens || 0));
-      const args = { requestCost, tokenCost: charged, refundCap, windowSeconds, window: entry.window };
+      const args = { requestCost, tokenCost: charged, refundCap: scopeRefundCap, windowSeconds, window: entry.window };
       // Same admitting-backend rule as commit (issue #173): an unreachable
       // shared store means this scope is not refunded, never that the local
       // counters absorb the refund.
       const result = entry.shared
-        ? (await shared.refundQuota(entry.key, args)) ?? { refunded: false, refundsUsed: 0, refundCap }
+        ? (await shared.refundQuota(entry.key, args)) ?? { refunded: false, refundsUsed: 0, refundCap: scopeRefundCap }
         : local.refund(entry.key, args);
       outcome.refunded = outcome.refunded && result.refunded;
       outcome.refundsUsed = Math.max(outcome.refundsUsed, result.refundsUsed);

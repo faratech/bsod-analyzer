@@ -10,11 +10,18 @@ interface AdProps {
 
 // Hook to check if element has sufficient width using ResizeObserver
 // (avoids forced reflows from reading offsetWidth synchronously)
-const useElementWidth = (ref: React.RefObject<HTMLElement | null>, minWidth: number = 100) => {
+const useElementWidth = (
+  ref: React.RefObject<HTMLElement | null>,
+  minWidth: number = 100,
+  enabled: boolean = true
+) => {
   const [hasWidth, setHasWidth] = useState(false);
 
   useEffect(() => {
-    if (!ref.current) return;
+    if (!enabled || !ref.current) {
+      setHasWidth(false);
+      return;
+    }
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -28,7 +35,7 @@ const useElementWidth = (ref: React.RefObject<HTMLElement | null>, minWidth: num
     return () => {
       resizeObserver.disconnect();
     };
-  }, [ref, minWidth]);
+  }, [ref, minWidth, enabled]);
 
   return hasWidth;
 };
@@ -44,32 +51,43 @@ export const DisplayAdSafe: React.FC<AdProps & { fixed?: boolean }> = ({
   fixed = false
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
-  const hasWidth = useElementWidth(containerRef, minWidth);
-  const [adPushed, setAdPushed] = useState(false);
   // Premium Supporters are ad-free. Default (anon/loading) renders ads, matching
   // the prerendered markup; the ad is removed only after SSO resolves premium.
   const isPremium = useOptionalAuth()?.isPremium ?? false;
+  const hasWidth = useElementWidth(containerRef, minWidth, !isPremium);
+  const [adPushed, setAdPushed] = useState(false);
 
   useEffect(() => {
-    if (isPremium) return;
-    if (hasWidth && !adPushed) {
-      try {
-        (window.adsbygoogle = window.adsbygoogle || []).push({});
-        setAdPushed(true);
-      } catch (err) {
-        // Retry once after delay for "No slot size" errors
-        if (err instanceof Error && err.message.includes('No slot size')) {
-          setTimeout(() => {
-            try {
-              (window.adsbygoogle = window.adsbygoogle || []).push({});
-              setAdPushed(true);
-            } catch (_) {
-              // Ad failed to load, silently ignore
-            }
-          }, 2000);
-        }
+    if (isPremium) {
+      setAdPushed(false);
+      return;
+    }
+    if (!hasWidth || adPushed) return;
+
+    let retryTimeout: ReturnType<typeof setTimeout> | null = null;
+    try {
+      (window.adsbygoogle = window.adsbygoogle || []).push({});
+      setAdPushed(true);
+    } catch (err) {
+      // Retry once after delay for "No slot size" errors
+      if (err instanceof Error && err.message.includes('No slot size')) {
+        retryTimeout = setTimeout(() => {
+          retryTimeout = null;
+          try {
+            (window.adsbygoogle = window.adsbygoogle || []).push({});
+            setAdPushed(true);
+          } catch (_) {
+            // Ad failed to load, silently ignore
+          }
+        }, 2000);
       }
     }
+
+    return () => {
+      if (retryTimeout !== null) {
+        clearTimeout(retryTimeout);
+      }
+    };
   }, [hasWidth, adPushed, isPremium]);
 
   if (isPremium) return null;
@@ -98,14 +116,19 @@ export const SafeAd: React.FC<{
   minWidth?: number;
 }> = ({ type, className = '', style = {}, minWidth = 200 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
-  const hasWidth = useElementWidth(containerRef, minWidth);
-  const [isVisible, setIsVisible] = useState(false);
-  const [adPushed, setAdPushed] = useState(false);
   // Premium Supporters are ad-free (see DisplayAdSafe for the hydration rationale).
   const isPremium = useOptionalAuth()?.isPremium ?? false;
+  const hasWidth = useElementWidth(containerRef, minWidth, !isPremium);
+  const [isVisible, setIsVisible] = useState(false);
+  const [adPushed, setAdPushed] = useState(false);
 
-  // Check if element is visible in viewport
+  // Check if element is visible in viewport; re-attach if isPremium flips true -> false
   useEffect(() => {
+    if (isPremium || !containerRef.current) {
+      setIsVisible(false);
+      return;
+    }
+
     const observer = new IntersectionObserver(
       ([entry]) => {
         setIsVisible(entry.isIntersecting);
@@ -113,16 +136,17 @@ export const SafeAd: React.FC<{
       { threshold: 0.1 }
     );
 
-    if (containerRef.current) {
-      observer.observe(containerRef.current);
-    }
+    observer.observe(containerRef.current);
 
     return () => observer.disconnect();
-  }, []);
+  }, [isPremium]);
 
   // Only push ad when visible and has width
   useEffect(() => {
-    if (isPremium) return;
+    if (isPremium) {
+      setAdPushed(false);
+      return;
+    }
     if (hasWidth && isVisible && !adPushed) {
       try {
         (window.adsbygoogle = window.adsbygoogle || []).push({});

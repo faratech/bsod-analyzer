@@ -426,3 +426,58 @@ test('unknown API paths get a JSON 404 before the page catch-all (issue #179)', 
     await app.fastify.close();
   }
 });
+
+test('async compression weakens strong ETags and compresses off-thread (#448, #467)', async () => {
+  const { compressBufferAsync, maybeCompressPayloadAsync } = await import('../server/rawCompression.js');
+  const payload = JSON.stringify({ data: 'compressible '.repeat(200) });
+  const br = await compressBufferAsync(Buffer.from(payload), 'br');
+  assert.equal(zlib.brotliDecompressSync(br).toString('utf8'), payload);
+
+  const headers = { ETag: '"strong-hash"', 'Content-Type': 'application/json; charset=utf-8' };
+  const res = {
+    headersSent: false,
+    statusCode: 200,
+    getHeader(name) { return headers[Object.keys(headers).find(k => k.toLowerCase() === name.toLowerCase())]; },
+    setHeader(name, value) { headers[name] = value; },
+    removeHeader(name) {
+      const k = Object.keys(headers).find(key => key.toLowerCase() === name.toLowerCase());
+      if (k) delete headers[k];
+    }
+  };
+  const body = await maybeCompressPayloadAsync({
+    req: { method: 'GET', headers: { 'accept-encoding': 'br, gzip' } },
+    res,
+    payload,
+    options: { enabled: true, threshold: 100 }
+  });
+  assert.equal(headers['Content-Encoding'], 'br');
+  assert.equal(headers.ETag, 'W/"strong-hash"');
+  assert.equal(zlib.brotliDecompressSync(body).toString('utf8'), payload);
+});
+
+test('staticMiddleware short-circuits /api and /health and supports preload indexing (#449)', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bsod-fastify-preload-'));
+  await fs.mkdir(path.join(root, 'api'), { recursive: true });
+  await fs.writeFile(path.join(root, 'api', 'shadow.txt'), 'must not be served by static');
+  await fs.writeFile(path.join(root, 'health'), 'must not be served by static');
+  await fs.writeFile(path.join(root, 'app.js'), 'console.log(1);');
+
+  const app = createFastifyCompatApp();
+  app.use(staticMiddleware(root, { preload: true }));
+  app.get('/api/shadow.txt', (_req, res) => res.json({ api: true }));
+  app.get('/health', (_req, res) => res.json({ healthy: true }));
+  app.use((_req, res) => res.status(404).send('not-found'));
+
+  try {
+    // Write a new file after middleware initialization; preload index skips disk probing.
+    await fs.writeFile(path.join(root, 'late.js'), 'console.log(2);');
+
+    assert.equal((await app.fastify.inject('/app.js')).payload, 'console.log(1);');
+    assert.deepEqual((await app.fastify.inject('/api/shadow.txt')).json(), { api: true });
+    assert.deepEqual((await app.fastify.inject('/health')).json(), { healthy: true });
+    assert.equal((await app.fastify.inject('/late.js')).statusCode, 404);
+  } finally {
+    await app.fastify.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

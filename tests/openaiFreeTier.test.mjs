@@ -151,3 +151,16 @@ test('server.js records OpenAI attempts through the budget (issue #211)', async 
   const { readFile } = await import('node:fs/promises');
   assert.match(await readFile(new URL('../server.js', import.meta.url), 'utf8'), /openAIFreeBudget\.recordAttempt\(responseOrError\)/);
 });
+
+test('setOrgUsage discards a stale refresh started on the previous UTC day (#471)', () => {
+  let clock = new Date('2026-10-29T23:59:55Z');
+  const budget = createOpenAIFreeBudget({ dailyCap: CAP, safetyBuffer: BUFFER, now: () => clock });
+  const startedDay = clock.toISOString().slice(0, 10);
+  // Refresh completes after UTC midnight.
+  clock = new Date('2026-10-30T00:00:05Z');
+  budget.setOrgUsage(9_500_000, 0, startedDay);
+  assert.equal(budget.projected(0), 0, 'yesterday org total must not poison today');
+  // A refresh started today still applies.
+  budget.setOrgUsage(500_000, 0, clock.toISOString().slice(0, 10));
+  assert.equal(budget.projected(0), 500_000);
+});

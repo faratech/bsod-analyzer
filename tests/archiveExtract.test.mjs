@@ -295,3 +295,55 @@ test('rar folders do not use up the file limit', async () => {
   };
   assert.deepEqual(await makeExtractor({ run, maxFileCount: 1 }).extractDumps(Buffer.alloc(1024), 'u.rar', 'rar'), []);
 });
+
+test('7z structural parser rejects symlinks, hardlinks, FIFOs, encrypted entries, and missing sizes, and passes -p -bb0 (#446)', async () => {
+  const seenArgs = [];
+  const listWith = stdout => makeExtractor({
+    run: async (_bin, args) => {
+      seenArgs.push(args);
+      return { stdout: `----------\n${stdout}` };
+    }
+  }).extractDumps(Buffer.alloc(1024), 'bad.7z', '7z');
+
+  await assert.rejects(() => listWith('Path = a.dmp\nSize = 4096\nSymbolic Link = /etc/passwd\n'), /special file|symbolic/i);
+  assert.ok(seenArgs[0].includes('-p') && seenArgs[0].includes('-bb0'), `7z listing args: ${seenArgs[0]}`);
+  await assert.rejects(() => listWith('Path = a.dmp\nSize = 4096\nHard Link = other.dmp\n'), /special file|hard/i);
+  await assert.rejects(() => listWith('Path = a.dmp\nSize = 4096\nMode = lrwxrwxrwx\n'), /special file|symbolic/i);
+  await assert.rejects(() => listWith('Path = a.dmp\nSize = 4096\nMode = prw-r--r--\n'), /special file/i);
+  await assert.rejects(() => listWith('Path = a.dmp\nSize = 4096\nAttributes = L\n'), /special file|symbolic/i);
+  await assert.rejects(() => listWith('Path = a.dmp\nSize = 4096\nEncrypted = +\n'), /password|encrypted/i);
+  await assert.rejects(() => listWith('Path = a.dmp\nFolder = -\n'), /uncompressed size/i);
+  await assert.rejects(() => listWith('Path = a.dmp\nSize = nope\n'), /uncompressed size/i);
+});
+
+test('streaming extraction kills child with SIGKILL when actual inflated bytes exceed cap (#446)', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const killedSignals = [];
+  const run = async () => ({
+    stdout: '----------\nPath = liar.dmp\nSize = 8192\nFolder = -\n'
+  });
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = sig => {
+      killedSignals.push(sig);
+      child.stdout.destroy();
+      queueMicrotask(() => child.emit('close', null, sig));
+      return true;
+    };
+    queueMicrotask(() => {
+      // Header claimed 8 KB, stream actually writes 64 KB (> 16 KB cap).
+      child.stdout.write(Buffer.alloc(32 * 1024, 0x41));
+      child.stdout.write(Buffer.alloc(32 * 1024, 0x42));
+    });
+    return child;
+  };
+  const extractor = makeExtractor({ maxRawFileSize: 16 * 1024, maxExtractedSize: 16 * 1024, run, spawnImpl });
+  await assert.rejects(
+    () => extractor.extractDumps(Buffer.alloc(1024), 'liar.7z', '7z'),
+    /too large|exceeds/i
+  );
+  assert.deepEqual(killedSignals, ['SIGKILL']);
+});

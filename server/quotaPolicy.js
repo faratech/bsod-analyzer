@@ -9,7 +9,7 @@
 // - 'invalid_response': the provider answered but the report failed validation
 // - 'config':           server misconfiguration (missing key, unknown model)
 // - 'unknown':          anything else (local bugs, unexpected throws)
-export const REFUNDABLE_FAILURE_CLASSES = new Set(['timeout', 'upstream', 'invalid_response']);
+export const REFUNDABLE_FAILURE_CLASSES = new Set(['timeout', 'upstream', 'invalid_response', 'config']);
 
 export function classifyQuotaFailure(error) {
   const code = error?.code;

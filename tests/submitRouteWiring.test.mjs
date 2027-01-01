@@ -67,16 +67,15 @@ test('/api/analyze answers an unconfirmed submit with the held 409 before readin
   assert.ok(body.includes(`return res.status(${name}.status).json(${name}.body)`), body);
 });
 
-// #437: the browser's status route reads only status fields, so it polls
-// without the result. The download route and the /api/analyze resolver (one
-// GET for status and analysis) read the result from the same answer.
-test('only the browser status route polls WinDBG with statusOnly (#437)', () => {
+// #437, #471: status polling reads only status fields (statusOnly: true), while
+// the download route and externalJobResolver's completion fetch read the full result.
+test('status routes poll WinDBG with statusOnly and fetch full result only on completion (#437, #471)', () => {
   const statusOnly = root => find(root, node => node.type === 'CallExpression' && node.callee.name === 'getWinDbgJob')
     .map(({ node }) => node.arguments[0].properties.some(p => p.key.name === 'statusOnly' && p.value.value === true));
   const handler = path => routes('get').find(entry => entry.path === path).call.arguments.at(-1);
   assert.deepEqual(statusOnly(handler('/api/windbg/status')), [true]);
   assert.deepEqual(statusOnly(handler('/api/windbg/download')), [false]);
-  assert.deepEqual(statusOnly(topLevelInit('externalJobResolver')), [false]);
+  assert.deepEqual(statusOnly(topLevelInit('externalJobResolver')), [true, false]);
 });
 
 // #440: a job may outlast the deadline, so a resubmission of its dump must be

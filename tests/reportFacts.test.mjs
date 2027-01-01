@@ -317,3 +317,26 @@ test('every Markdown link form is defused (issue #223)', () => {
   assert.equal(neutralizeMarkdownLinks('[click](https://a.example/x)'), 'click (https://a.example/x)');
   assertScalesLinearly('neutralizeMarkdownLinks', neutralizeMarkdownLinks, scale => `\n${' >'.repeat(20_000 * scale)}${'['.repeat(20_000 * scale)}`);
 });
+
+test('generateMarkdownReport uses dynamic fences, escapes </details>, and escapes table cells (#453)', () => {
+  const md = generateMarkdownReport(dumpFile({
+    summary: 'Crash.',
+    probableCause: 'nt',
+    callStack: [{ address: '0x1', module: 'nt', function: 'foo```bar', offset: '0x1' }],
+    rawWinDbgOutput: 'line1\n```\n</details>\n</DETAILS>\n````\nline2',
+    parameterAnalysis: [{
+      parameter: 'Param | 1',
+      rawValue: '0x10`20',
+      decoded: 'line1\nline2 | pipe',
+      significance: 'sig | value'
+    }]
+  }));
+  // Dynamic fence must be at least 5 backticks because rawWinDbgOutput contains ````.
+  assert.match(md, /`````text\n/);
+  // Raw output must not contain an unescaped </details> that breaks out of the collapsible block.
+  const detailsBody = md.split('<details>')[1] || '';
+  assert.equal((detailsBody.match(/<\/details>/gi) || []).length, 1, 'only the real closing </details> tag remains');
+  // Table row must escape pipes and collapse newlines.
+  assert.match(md, /\| Param \\\| 1 \|/);
+  assert.match(md, /line1 line2 \\\| pipe/);
+});

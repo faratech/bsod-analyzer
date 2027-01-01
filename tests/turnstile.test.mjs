@@ -74,3 +74,12 @@ test('prune drops reservations older than the window', () => {
   assert.equal(guard.reserve('token-old', now).reserved, true);
   assert.equal(guard.reserve('token-new', now).duplicate, true);
 });
+
+test('replay guard bounds in-memory size via maxEntries (#458)', () => {
+  const guard = createTurnstileReplayGuard({ maxEntries: 4 });
+  const now = Date.now();
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal(guard.reserve(`tok-${i}`, now + i).reserved, true);
+  }
+  assert.ok(guard.size() <= 4, `size ${guard.size()} should stay <= 4`);
+});

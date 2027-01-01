@@ -41,7 +41,10 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 function installClock(t) {
   const saved = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
   const savedNow = Date.now;
-  let now = 1_800_000_000_000;
+  const savedPerfNow = globalThis.performance?.now;
+  const startNow = 1_800_000_000_000;
+  let now = startNow;
+  let perfOffset = 0;
   let nextId = 1;
   const timers = new Map();
   globalThis.setTimeout = (fn, ms = 0) => {
@@ -51,14 +54,20 @@ function installClock(t) {
   };
   globalThis.clearTimeout = id => { timers.delete(id); };
   Date.now = () => now;
+  if (globalThis.performance) {
+    globalThis.performance.now = () => (now - startNow) + perfOffset;
+  }
   t.after(() => {
     Object.assign(globalThis, saved);
     Date.now = savedNow;
+    if (globalThis.performance && savedPerfNow) globalThis.performance.now = savedPerfNow;
   });
   return {
     now: () => now,
     // The clock moves on while a request is answered.
     skip(ms) { now += ms; },
+    // Simulate a wall-clock jump without changing monotonic performance.now().
+    jumpWallClock(deltaMs) { now += deltaMs; perfOffset -= deltaMs; },
     async advance(ms) {
       const end = now + ms;
       for (;;) {
@@ -288,4 +297,169 @@ test('a finished job and another file are uploaded as before', async t => {
   assert.equal(run.uploads, 2, 'the finished job is not reused');
   await run.again([0x4d, 0x44, 0x4d, 0x50, 1]);
   assert.equal(run.uploads, 3, 'another dump has its own job');
+});
+
+test('a backward wall-clock jump does not distort monotonic poll timeout (#463)', async t => {
+  let jumped = false;
+  const run = await startPolling(t, (elapsed, _n, clock) => {
+    if (!jumped && elapsed >= 10_000) {
+      jumped = true;
+      clock.jumpWallClock(-30 * 60_000);
+    }
+    return jobStatus('processing');
+  });
+  await run.clock.advance(11 * 60_000);
+  assert.ok(jumped);
+  assert.match(run.result?.error || '', /timed out after 10 minutes/);
+});
+
+test('transient 5xx download failure keeps unfinished job so retry skips re-upload; 404 drops it (#464)', async t => {
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    XMLHttpRequest: globalThis.XMLHttpRequest,
+    fetch: globalThis.fetch
+  };
+  t.after(() => Object.assign(globalThis, saved));
+  globalThis.window = new EventTarget();
+  globalThis.window.localStorage = { getItem: () => null, setItem() {} };
+  globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible', cookie: '' });
+
+  const { analyzeWithWinDBG } = await loadModule('services/windbgService.ts');
+  const clock = installClock(t);
+  let uploads = 0;
+  let statusCalls = 0;
+  let downloadMode = '503';
+  globalThis.XMLHttpRequest = class {
+    upload = {};
+    open() {}
+    setRequestHeader() {}
+    getResponseHeader() { return null; }
+    send() {
+      uploads++;
+      this.status = 200;
+      this.responseText = JSON.stringify({ success: true, data: { uid: `uid-${uploads}`, status: 'pending', handle: 'h' } });
+      queueMicrotask(() => this.onload());
+    }
+    abort() {}
+  };
+  globalThis.fetch = async url => {
+    if (String(url).startsWith('/api/windbg/status')) {
+      statusCalls++;
+      return jobStatus('completed');
+    }
+    if (downloadMode === '503') return status(503, { success: false, error: 'busy' });
+    if (downloadMode === '404') return status(404, { success: false, error: 'gone' });
+    return status(200, { success: true, analysisText: 'BUGCHECK_CODE: d1' });
+  };
+
+  const waitForResult = async (promise, expectActivity) => {
+    let done = false;
+    let value;
+    promise.then(v => { done = true; value = v; });
+    // Let async SHA-256 hashing finish in real time before advancing the fake clock.
+    for (let i = 0; i < 5000 && !done && !expectActivity(); i += 1) {
+      await settle();
+    }
+    for (let i = 0; i < 500 && !done; i += 1) {
+      await settle();
+      await clock.advance(2_000);
+    }
+    assert.ok(done, 'analysis settled');
+    return value;
+  };
+
+  const file = new File([new Uint8Array([0x4d, 0x44, 0x4d, 0x50, 9])], 'crash.dmp');
+  const first = await waitForResult(analyzeWithWinDBG(file), () => uploads >= 1);
+  assert.equal(first.success, false);
+  assert.equal(uploads, 1);
+
+  // Retry after 503 download failure: resumes the completed job directly without re-uploading or double-polling!
+  const beforeStatus = statusCalls;
+  downloadMode = 'ok';
+  const second = await waitForResult(analyzeWithWinDBG(file), () => statusCalls > beforeStatus);
+  assert.equal(second.success, true, second.error);
+  assert.equal(uploads, 1, 'no re-upload after 5xx download failure');
+  assert.equal(statusCalls - beforeStatus, 1, 'findUnfinishedJob status reused without double-polling');
+
+  // Now verify 404 on download drops the unfinished job so a retry re-uploads.
+  const file2 = new File([new Uint8Array([0x4d, 0x44, 0x4d, 0x50, 10])], 'crash2.dmp');
+  downloadMode = '404';
+  const third = await waitForResult(analyzeWithWinDBG(file2), () => uploads >= 2);
+  assert.equal(third.success, false);
+  assert.equal(uploads, 2);
+
+  downloadMode = 'ok';
+  const fourth = await waitForResult(analyzeWithWinDBG(file2), () => uploads >= 3);
+  assert.equal(fourth.success, true);
+  assert.equal(uploads, 3, '404 download failure dropped unfinished job so retry re-uploaded');
+});
+
+test('per-request status timeout retries instead of aborting the whole analysis (#462)', async t => {
+  const savedTimeout = AbortSignal.timeout;
+  let calls = 0;
+  AbortSignal.timeout = () => {
+    const c = new AbortController();
+    if (calls === 0) queueMicrotask(() => c.abort(Object.assign(new Error('timeout'), { name: 'TimeoutError' })));
+    return c.signal;
+  };
+  t.after(() => { AbortSignal.timeout = savedTimeout; });
+
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    XMLHttpRequest: globalThis.XMLHttpRequest,
+    fetch: globalThis.fetch
+  };
+  t.after(() => Object.assign(globalThis, saved));
+  globalThis.window = new EventTarget();
+  globalThis.window.localStorage = { getItem: () => null, setItem() {} };
+  globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible', cookie: '' });
+
+  const { analyzeWithWinDBG } = await loadModule('services/windbgService.ts');
+  const clock = installClock(t);
+  let sentUpload = false;
+  globalThis.XMLHttpRequest = class {
+    upload = {};
+    open() {}
+    setRequestHeader() {}
+    getResponseHeader() { return null; }
+    send() {
+      sentUpload = true;
+      this.status = 200;
+      this.responseText = JSON.stringify({ success: true, data: { uid: 'uid-timeout', status: 'pending', handle: 'h' } });
+      queueMicrotask(() => this.onload());
+    }
+    abort() {}
+  };
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('/api/windbg/status')) {
+      calls++;
+      if (calls === 1) {
+        return new Promise((_resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          init?.signal?.addEventListener('abort', () => reject(init.signal.reason || new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      return jobStatus('completed');
+    }
+    return status(200, { success: true, analysisText: 'BUGCHECK_CODE: d1' });
+  };
+
+  const file = new File([new Uint8Array([0x4d, 0x44, 0x4d, 0x50, 11])], 'timeout.dmp');
+  let res = null;
+  analyzeWithWinDBG(file).then(v => { res = v; });
+  for (let i = 0; i < 5000 && !res && !sentUpload; i += 1) {
+    await settle();
+  }
+  for (let i = 0; i < 500 && !res; i += 1) {
+    await settle();
+    await clock.advance(2_000);
+  }
+  assert.ok(res, 'analysis settled');
+  assert.equal(res.success, true, res.error);
+  assert.equal(calls, 2, 'timed-out status request retried instead of aborting');
 });

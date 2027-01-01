@@ -708,7 +708,9 @@ test('the local read/write address skips what the debugger printed before it', (
     ['Unable to get MmSystemRangeStart\nGetUlongPtrFromAddress: unable to read from fffff80002f0a300\n 0000000000000028 \n', '0000000000000028'],
     [' 0000000000000010 \r\n', '0000000000000010'],
     ['\n 0000000000000010\n', '0000000000000010'],
-    [' fffff8a0`00001000 Paged pool\n', 'fffff8a0`00001000 Paged pool'],
+    [' fffff8a0`00001000\n', 'fffff8a0`00001000'],
+    [' fffff8a0`00001000 Paged pool\n', undefined],
+    [' deadbeef Unable to get MiVisibleState\n 0000000000000042\n', '0000000000000042'],
     [`fffff8008dbc54d8: Unable to get MiVisibleState\n${noise}`, undefined]
   ]) {
     for (const [label, key] of [['READ_ADDRESS', 'readAddress'], ['WRITE_ADDRESS', 'writeAddress']]) {
@@ -788,4 +790,107 @@ test('lmv fields and the failure hash keep their captures', () => {
   for (const gap of ['\n    ', '  \n\n  ', '\n']) {
     assert.equal(analyzeSignal(`    Key  : Failure.Hash${gap}Value: {9a3c1f2e}\n`).crash.failureHash, '{9a3c1f2e}', JSON.stringify(gap));
   }
+});
+
+test('WINDBG_JOB_ERROR_MESSAGES.upload describes a retryable upload error (#451)', async () => {
+  const { WINDBG_JOB_ERROR_MESSAGES } = await import('../shared/windbgApiClient.js');
+  assert.match(WINDBG_JOB_ERROR_MESSAGES.upload, /try again later/i);
+  assert.doesNotMatch(WINDBG_JOB_ERROR_MESSAGES.upload, /could not read the uploaded dump/i);
+});
+
+test('readJsonResponse enforces the 24 MB body cap on content-length and streams (#452)', async () => {
+  const { getWinDbgJob } = await import('../shared/windbgApiClient.js');
+  // Declared Content-Length > 24 MB rejects without buffering.
+  await assert.rejects(
+    () => getWinDbgJob({
+      baseUrl: 'https://windbg.example',
+      apiKey: 'secret',
+      jobId: 'job-big',
+      fetchImpl: async () => new Response('{"ok":true}', {
+        status: 200,
+        headers: { 'content-length': String(25 * 1024 * 1024) }
+      })
+    }),
+    err => err.code === 'WINDBG_UPSTREAM_RESPONSE_TOO_LARGE'
+  );
+
+  // Streaming body exceeding 24 MB without Content-Length rejects mid-stream.
+  const chunk = new Uint8Array(2 * 1024 * 1024).fill(0x20);
+  let sent = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (sent >= 13) { controller.close(); return; }
+      sent += 1;
+      controller.enqueue(chunk);
+    }
+  });
+  await assert.rejects(
+    () => getWinDbgJob({
+      baseUrl: 'https://windbg.example',
+      apiKey: 'secret',
+      jobId: 'job-stream-big',
+      fetchImpl: async () => new Response(stream, { status: 200 })
+    }),
+    err => err.code === 'WINDBG_UPSTREAM_RESPONSE_TOO_LARGE'
+  );
+});
+
+test('extractRelevantWinDbgSignal allow-lists top-level keys, caps JSON at 48 KB, and falls back when ai_signal lacks crash facts (#452, #455)', () => {
+  // Unknown keys are dropped; huge sectionExcerpts are trimmed to fit 48 KB.
+  const oversized = extractRelevantWinDbgSignal({
+    result: {
+      ai_signal: {
+        schema: 'windbg_crash_signal_v1',
+        execution: { timedOut: false },
+        bugcheck: { code: '0xD1', name: 'DRIVER_IRQL_NOT_LESS_OR_EQUAL' },
+        evilExtra: 'should be stripped',
+        sectionExcerpts: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`STEP_${i}`, 'x'.repeat(10_000)])),
+        notableModules: Array.from({ length: 50 }, (_, i) => ({ name: `mod${i}`, imageName: `mod${i}.sys` }))
+      }
+    }
+  });
+  assert.equal(oversized.evilExtra, undefined);
+  assert.equal(oversized.bugcheck.code, '0xD1');
+  assert.ok(Buffer.byteLength(JSON.stringify(oversized), 'utf8') <= 48 * 1024);
+
+  // Schema + execution + rawStdoutOmitted only has no substantive facts -> fall back to local extraction (#455).
+  const fallback = extractRelevantWinDbgSignal({
+    result: {
+      ai_signal: { schema: 'windbg_crash_signal_v1', execution: { exitCode: 0 }, rawStdoutOmitted: true },
+      sections: { STEP_03_analyze_v: 'BUGCHECK_CODE:  3b\nMODULE_NAME: nvlddmkm\nIMAGE_NAME:  My Driver.sys\n' }
+    }
+  });
+  assert.equal(fallback.bugcheck.code, '0x3B');
+  assert.equal(fallback.crash.imageName, 'My Driver.sys');
+});
+
+test('raw_output_pruned placeholder is not cached as raw WinDBG output, CRLF and sysinfo warnings are normalized (#466)', async () => {
+  const { extractWinDbgAnalysisText } = await import('../shared/windbgApiClient.js');
+  // Placeholder stdout alone returns empty so it is never cached for 7 days.
+  assert.equal(extractWinDbgAnalysisText({
+    result: { raw_output_pruned: true, stdout: '[raw output pruned]' }
+  }), '');
+  // With non-pruned sections present, the placeholder stdout is skipped while sections survive.
+  const prunedWithSections = extractWinDbgAnalysisText({
+    result: {
+      raw_output_pruned: true,
+      stdout: '[raw output pruned]',
+      sections: { STEP_03_analyze_v: 'BUGCHECK_CODE:  a\r\nIMAGE_NAME:  My Space Driver.sys\r\n' }
+    }
+  });
+  assert.ok(!prunedWithSections.includes('[raw output pruned]'));
+  assert.match(prunedWithSections, /BUGCHECK_CODE/);
+
+  const local = extractRelevantWinDbgSignal({
+    result: {
+      sections: {
+        STEP_03_analyze_v: 'IRQL_NOT_LESS_OR_EQUAL (a)\r\nDescription line.\r\nBUGCHECK_CODE:  a\r\nIMAGE_NAME:  My Space Driver.sys\r\n',
+        STEP_09_warnings: 'sysinfo: could not find necessary interfaces\n*** ERROR: Module load completed but symbols could not be loaded for bad.sys\n'
+      },
+      stdout: 'sysinfo: could not find necessary interfaces\n*** ERROR: Module load completed but symbols could not be loaded for bad.sys\n'
+    }
+  });
+  assert.equal(local.bugcheck.name, 'IRQL_NOT_LESS_OR_EQUAL');
+  assert.equal(local.crash.imageName, 'My Space Driver.sys');
+  assert.ok(!local.debuggerWarnings?.some(w => /sysinfo: could not find necessary interfaces/i.test(w)));
 });

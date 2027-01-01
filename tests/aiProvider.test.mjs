@@ -718,3 +718,21 @@ test('a retry wait ends when the leg is aborted (issue #207)', async () => {
   assert.equal(calls, 1);
   assert.ok(Date.now() - started < 1_500, 'the 2 s wait was cut short');
 });
+
+test('Experiential retryable 429 passes the real AbortSignal to sleepImpl instead of shadowed errorText (#445)', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const result = await experiential(async (_url, { signal }) => {
+    assert.ok(signal instanceof AbortSignal);
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ error: { message: 'rate limit burst' } }), {
+        status: 429,
+        headers: { 'Retry-After': '0' }
+      });
+    }
+    return okReply();
+  }, { signal: controller.signal, maxRetries: 1, sleepImpl: undefined });
+  assert.equal(calls, 2);
+  assert.equal(result.text, '{"ok":true}');
+});

@@ -18,13 +18,19 @@ function fingerprint(token) {
 // never the raw token (issue #72's single-use map must not hold live secrets).
 export { fingerprint as fingerprintToken };
 
-export function createTurnstileReplayGuard() {
+export function createTurnstileReplayGuard({ maxEntries = 20_000, maxAgeMs = 5 * 60 * 1000 } = {}) {
   const reserved = new Map(); // token fingerprint -> first-use timestamp
 
   // Returns { reserved: true } or { duplicate: true }.
   function reserve(token, now = Date.now()) {
     const key = fingerprint(token);
     if (reserved.has(key)) return { duplicate: true };
+    if (reserved.size >= maxEntries) {
+      prune(maxAgeMs, now);
+      while (reserved.size >= maxEntries) {
+        reserved.delete(reserved.keys().next().value);
+      }
+    }
     reserved.set(key, now);
     return { reserved: true };
   }

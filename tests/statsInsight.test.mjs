@@ -311,3 +311,32 @@ test('the whole round has a deadline, not only each call (#322)', { timeout: 500
   assert.equal(result.available, false);
   assert.deepEqual(calls, ['a:free'], 'the expired round starts no further model');
 });
+
+test('registerStatsInsightRoute sets Cache-Control: no-store when unavailable and public cache when available (#457)', async () => {
+  const { registerStatsInsightRoute } = await import('../server/statsInsight.js');
+  const { createFastifyCompatApp } = await import('../server/fastifyCompat.js');
+
+  let available = false;
+  const app = createFastifyCompatApp();
+  registerStatsInsightRoute(app, {
+    service: {
+      getInsight: async () => (available
+        ? { available: true, text: 'Insight ready.', model: 'test', cached: false }
+        : { available: false })
+    }
+  });
+  try {
+    const down = await app.fastify.inject({ method: 'GET', url: '/api/stats/insight' });
+    assert.equal(down.statusCode, 200);
+    assert.equal(down.headers['cache-control'], 'no-store');
+    assert.equal(down.json().available, false);
+
+    available = true;
+    const up = await app.fastify.inject({ method: 'GET', url: '/api/stats/insight' });
+    assert.equal(up.statusCode, 200);
+    assert.equal(up.headers['cache-control'], 'public, max-age=120, s-maxage=300');
+    assert.equal(up.json().available, true);
+  } finally {
+    await app.fastify.close();
+  }
+});

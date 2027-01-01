@@ -20,11 +20,11 @@ test('quota failures classify into refundable and non-refundable classes', () =>
   assert.equal(classifyQuotaFailure(new TypeError('cannot read property')), 'unknown');
 });
 
-test('refunds apply to upstream/timeout/invalid-response failures only', () => {
+test('refunds apply to upstream/timeout/invalid-response/config failures only (#465)', () => {
   assert.equal(shouldRefund({ code: 'AI_TIMEOUT' }), true);
   assert.equal(shouldRefund({ status: 500 }), true);
   assert.equal(shouldRefund({ code: 'INVALID_AI_RESPONSE' }), true);
-  assert.equal(shouldRefund({ code: 'AI_NOT_CONFIGURED' }), false);
+  assert.equal(shouldRefund({ code: 'AI_NOT_CONFIGURED' }), true);
   assert.equal(shouldRefund(new TypeError('bug')), false);
 });
 
@@ -204,4 +204,15 @@ test('a positive provider limit smaller than the shard count keeps a share of 1;
   for (const off of [0, undefined, -5]) {
     assert.equal(quota.reserve('q', { ...args, hourlyInputLimit: off }).reason, 'invalid', String(off));
   }
+});
+
+test('session quota store bounds in-memory map size via maxEntries (#458)', () => {
+  const quota = createSessionQuotaStore({ maxEntries: 5 });
+  const now = 1_000_000;
+  for (let i = 0; i < 12; i += 1) {
+    assert.equal(quota.reserve(`k-${i}`, {
+      requestCost: 1, tokenCost: 10, requestLimit: 10, tokenLimit: 1000, windowSeconds: WINDOW, now: now + i
+    }).allowed, true);
+  }
+  assert.ok(quota.size() <= 5, `quota store size ${quota.size()} should stay <= 5`);
 });

@@ -64,6 +64,17 @@ test('normalizeRateLimitIp groups IPv6 clients by /64 and keeps IPv4 exact', () 
   assert.equal(normalizeRateLimitIp('2001:0db8:0001:0002:ffff::1'), '2001:db8:1:2::/64');
   assert.notEqual(normalizeRateLimitIp('2001:db8:1:3::1'), normalizeRateLimitIp('2001:db8:1:2::1'));
   assert.equal(normalizeRateLimitIp('::ffff:203.0.113.7'), '203.0.113.7');
+  assert.equal(normalizeRateLimitIp('::FFFF:203.0.113.7'), '203.0.113.7');
+  assert.equal(normalizeRateLimitIp('0:0:0:0:0:ffff:203.0.113.7'), '203.0.113.7');
+  assert.equal(normalizeRateLimitIp('0000:0000:0000:0000:0000:FFFF:203.0.113.7'), '203.0.113.7');
   assert.equal(normalizeRateLimitIp('203.0.113.7, 10.0.0.1'), '203.0.113.7');
   assert.equal(normalizeRateLimitIp(''), 'unknown');
+});
+
+test('memory rate-limit store enforces maxEntries cap (#458)', async () => {
+  const store = createMemoryRateLimitStore(60_000, { maxEntries: 5 });
+  for (let i = 0; i < 12; i += 1) {
+    await store.increment(`ip-${i}`);
+  }
+  assert.ok(store.size() <= 5, `size ${store.size()} should stay <= 5`);
 });

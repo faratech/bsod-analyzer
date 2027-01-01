@@ -5,7 +5,7 @@ import { optionalImport } from './chunkReload';
 
 // About 28 KB gzip that only ZIP uploads need.
 async function openZip(file: File): Promise<JSZip> {
-  const { default: Zip } = await optionalImport(() => import('jszip')).catch(() => {
+  const { default: Zip } = await optionalImport(() => import('jszip'), 'jszip').catch(() => {
     throw new Error('The ZIP reader could not be loaded. Check your connection, or upload the .dmp file itself.');
   });
   return new Zip().loadAsync(file);
@@ -18,13 +18,10 @@ export interface ZipValidationResult {
   fileCount?: number;
 }
 
-export async function validateZipFile(file: File): Promise<ZipValidationResult> {
+function validateLoadedZip(zip: JSZip, archiveSize: number): ZipValidationResult {
   try {
-    const zip = await openZip(file);
-
     let totalExtractedSize = 0;
     let fileCount = 0;
-    const filePromises: Promise<void>[] = [];
 
     // Check each file in the zip
     zip.forEach((relativePath, zipEntry) => {
@@ -52,7 +49,7 @@ export async function validateZipFile(file: File): Promise<ZipValidationResult> 
 
       // Safely check uncompressed size from metadata first to avoid decompressing
       const listedSize = (zipEntry as any)._data?.uncompressedSize;
-      if (typeof listedSize === 'number') {
+      if (typeof listedSize === 'number' && Number.isFinite(listedSize) && listedSize >= 0) {
         totalExtractedSize += listedSize;
         if (totalExtractedSize > SECURITY_CONFIG.zip.maxExtractedSize) {
           throw new Error(`ZIP extraction size exceeds limit of ${formatBytes(SECURITY_CONFIG.zip.maxExtractedSize)}.`);
@@ -65,11 +62,8 @@ export async function validateZipFile(file: File): Promise<ZipValidationResult> 
       }
     });
 
-    // Wait for all file size calculations
-    await Promise.all(filePromises);
-
     // Check compression ratio (potential zip bomb)
-    const compressionRatio = file.size > 0 ? totalExtractedSize / file.size : Infinity;
+    const compressionRatio = archiveSize > 0 ? totalExtractedSize / archiveSize : Infinity;
     if (compressionRatio > SECURITY_CONFIG.zip.maxCompressionRatio) {
       throw new Error(`Suspicious compression ratio (${compressionRatio.toFixed(1)}:1). File may be a zip bomb.`);
     }
@@ -84,6 +78,18 @@ export async function validateZipFile(file: File): Promise<ZipValidationResult> 
       extractedSize: totalExtractedSize,
       fileCount
     };
+  } catch (error) {
+    return {
+      valid: false,
+      error: error instanceof Error ? error.message : 'Failed to validate ZIP file.'
+    };
+  }
+}
+
+export async function validateZipFile(file: File): Promise<ZipValidationResult> {
+  try {
+    const zip = await openZip(file);
+    return validateLoadedZip(zip, file.size);
   } catch (error) {
     return {
       valid: false,
@@ -149,14 +155,13 @@ export async function extractZipSafely(file: File): Promise<{ files: File[], err
   const errors: string[] = [];
 
   try {
-    // Validate ZIP first
-    const validation = await validateZipFile(file);
+    // Load and validate ZIP once so large archives are not parsed twice
+    const zip = await openZip(file);
+    const validation = validateLoadedZip(zip, file.size);
     if (!validation.valid) {
       errors.push(validation.error!);
       return { files, errors };
     }
-
-    const zip = await openZip(file);
 
     const entries: Array<[string, JSZip.JSZipObject]> = [];
     zip.forEach((relativePath, zipEntry) => {
@@ -175,7 +180,8 @@ export async function extractZipSafely(file: File): Promise<{ files: File[], err
     for (const [relativePath, zipEntry] of entries) {
       const fileName = relativePath.split('/').pop() || '';
       const declared = (zipEntry as any)._data?.uncompressedSize;
-      const declaredLimit = typeof declared === 'number' ? declared : 0;
+      const declaredLimit =
+        typeof declared === 'number' && Number.isFinite(declared) && declared >= 0 ? declared : 0;
       const budgetBound = declaredLimit >= remaining;
       const limit = Math.min(declaredLimit, remaining);
       let blob: Blob;

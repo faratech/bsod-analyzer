@@ -186,9 +186,14 @@ export function createStatsInsightService({
 
 export function registerStatsInsightRoute(app, { service, limiter }) {
   const handler = async (_req, res) => {
-    // NOTE: the compat layer's res.set() takes a headers object only.
-    res.set({ 'Cache-Control': 'public, max-age=120, s-maxage=300' });
     const insight = await service.getInsight();
+    // Only cache when an insight is actually available; never let CDN/browsers
+    // pin a transient { available: false } response (#457).
+    res.set({
+      'Cache-Control': insight?.available
+        ? 'public, max-age=120, s-maxage=300'
+        : 'no-store'
+    });
     res.json({ success: true, ...insight });
   };
   const args = ['/api/stats/insight'];

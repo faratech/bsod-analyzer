@@ -1,7 +1,10 @@
 import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 
 const PREFERRED_ENCODINGS = ['zstd', 'br', 'gzip', 'deflate'];
 const DEFAULT_THRESHOLD_BYTES = 1024;
+const DYNAMIC_BROTLI_QUALITY = 4;
+const DYNAMIC_ZSTD_LEVEL = 3;
 const NO_BODY_STATUS_CODES = new Set([101, 204, 304]);
 const COMPRESSIBLE_APPLICATION_TYPES = new Set([
   'application/ecmascript',
@@ -13,6 +16,11 @@ const COMPRESSIBLE_APPLICATION_TYPES = new Set([
   'application/xhtml+xml',
   'application/xml'
 ]);
+
+const zstdCompressAsync = typeof zlib.zstdCompress === 'function' ? promisify(zlib.zstdCompress) : null;
+const brotliCompressAsync = typeof zlib.brotliCompress === 'function' ? promisify(zlib.brotliCompress) : null;
+const gzipAsync = typeof zlib.gzip === 'function' ? promisify(zlib.gzip) : null;
+const deflateAsync = typeof zlib.deflate === 'function' ? promisify(zlib.deflate) : null;
 
 function supportsEncoding(encoding) {
   if (encoding === 'zstd') return typeof zlib.zstdCompressSync === 'function';
@@ -86,6 +94,15 @@ function appendVaryAcceptEncoding(res) {
   res.setHeader('Vary', values.join(', '));
 }
 
+// RFC 9110 §8.8.3.2: applying content-coding alters the representation bytes,
+// so a strong ETag computed on the identity body must be weakened (#467).
+function weakenEtag(res) {
+  const etag = getHeader(res, 'ETag').trim();
+  if (etag && !etag.startsWith('W/')) {
+    res.setHeader('ETag', `W/${etag}`);
+  }
+}
+
 export function isCompressibleContentType(contentType) {
   const normalized = String(contentType || '').split(';')[0].trim().toLowerCase();
   if (!normalized) return false;
@@ -104,11 +121,40 @@ function toBuffer(payload) {
   return null;
 }
 
+function dynamicCompressionOptions(encoding, byteLength) {
+  if (encoding === 'br') {
+    return {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: DYNAMIC_BROTLI_QUALITY,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: byteLength
+      }
+    };
+  }
+  if (encoding === 'zstd') {
+    return {
+      params: {
+        [zlib.constants.ZSTD_c_compressionLevel]: DYNAMIC_ZSTD_LEVEL
+      }
+    };
+  }
+  return undefined;
+}
+
 export function compressBuffer(buffer, encoding) {
-  if (encoding === 'zstd') return zlib.zstdCompressSync(buffer);
-  if (encoding === 'br') return zlib.brotliCompressSync(buffer);
+  const opts = dynamicCompressionOptions(encoding, buffer.length);
+  if (encoding === 'zstd') return zlib.zstdCompressSync(buffer, opts);
+  if (encoding === 'br') return zlib.brotliCompressSync(buffer, opts);
   if (encoding === 'gzip') return zlib.gzipSync(buffer);
   if (encoding === 'deflate') return zlib.deflateSync(buffer);
+  return buffer;
+}
+
+export async function compressBufferAsync(buffer, encoding) {
+  const opts = dynamicCompressionOptions(encoding, buffer.length);
+  if (encoding === 'zstd' && zstdCompressAsync) return zstdCompressAsync(buffer, opts);
+  if (encoding === 'br' && brotliCompressAsync) return brotliCompressAsync(buffer, opts);
+  if (encoding === 'gzip' && gzipAsync) return gzipAsync(buffer);
+  if (encoding === 'deflate' && deflateAsync) return deflateAsync(buffer);
   return buffer;
 }
 
@@ -120,27 +166,46 @@ function resolveForcedEncoding(forceEncoding, req, res, payload) {
   return encoding && supportsEncoding(encoding) ? encoding : null;
 }
 
-export function maybeCompressPayload({ req, res, payload, options = {} }) {
-  if (options.enabled === false || res.headersSent) return payload;
-  if (String(req?.method || '').toUpperCase() === 'HEAD') return payload;
-  if (NO_BODY_STATUS_CODES.has(res.statusCode)) return payload;
-  if (getHeader(res, 'Content-Encoding')) return payload;
-  if (/no-transform/i.test(getHeader(res, 'Cache-Control'))) return payload;
-  if (!isCompressibleContentType(getHeader(res, 'Content-Type'))) return payload;
+export function selectCompression({ req, res, payload, options = {} }) {
+  if (options.enabled === false || res.headersSent) return null;
+  if (String(req?.method || '').toUpperCase() === 'HEAD') return null;
+  if (NO_BODY_STATUS_CODES.has(res.statusCode)) return null;
+  if (getHeader(res, 'Content-Encoding')) return null;
+  if (/no-transform/i.test(getHeader(res, 'Cache-Control'))) return null;
+  if (!isCompressibleContentType(getHeader(res, 'Content-Type'))) return null;
 
   const buffer = toBuffer(payload);
   const forcedEncoding = resolveForcedEncoding(options.forceEncoding, req, res, payload);
   const threshold = forcedEncoding
     ? (Number.isFinite(options.forceThreshold) ? options.forceThreshold : 0)
     : (Number.isFinite(options.threshold) ? options.threshold : DEFAULT_THRESHOLD_BYTES);
-  if (!buffer || buffer.length < threshold) return payload;
+  if (!buffer || buffer.length < threshold) return null;
 
   const encoding = forcedEncoding || negotiateEncoding(req?.headers?.['accept-encoding']);
-  if (!encoding) return payload;
+  if (!encoding) return null;
+  return { buffer, encoding };
+}
 
-  const compressed = compressBuffer(buffer, encoding);
+function applyCompressedHeaders(res, encoding, byteLength) {
   res.setHeader('Content-Encoding', encoding);
-  res.setHeader('Content-Length', String(compressed.length));
+  res.setHeader('Content-Length', String(byteLength));
   appendVaryAcceptEncoding(res);
+  weakenEtag(res);
+}
+
+export function maybeCompressPayload({ req, res, payload, options = {} }) {
+  const selected = selectCompression({ req, res, payload, options });
+  if (!selected) return payload;
+  const compressed = compressBuffer(selected.buffer, selected.encoding);
+  applyCompressedHeaders(res, selected.encoding, compressed.length);
+  return compressed;
+}
+
+export async function maybeCompressPayloadAsync({ req, res, payload, options = {} }) {
+  const selected = selectCompression({ req, res, payload, options });
+  if (!selected) return payload;
+  const compressed = await compressBufferAsync(selected.buffer, selected.encoding);
+  if (res.headersSent || res.writableEnded || res.destroyed) return payload;
+  applyCompressedHeaders(res, selected.encoding, compressed.length);
   return compressed;
 }

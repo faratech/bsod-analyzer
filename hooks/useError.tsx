@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 
 interface UseErrorReturn {
   error: string | null;
@@ -8,18 +8,40 @@ interface UseErrorReturn {
 }
 
 export function useError(initialError: string | null = null): UseErrorReturn {
-  const [error, setError] = useState<string | null>(initialError);
+  const [error, setErrorState] = useState<string | null>(initialError);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPendingTimeout = useCallback(() => {
+    if (timeoutRef.current !== null) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+  }, []);
+
+  const setError = useCallback((nextError: string | null) => {
+    clearPendingTimeout();
+    setErrorState(nextError);
+  }, [clearPendingTimeout]);
 
   const clearError = useCallback(() => {
-    setError(null);
-  }, []);
+    clearPendingTimeout();
+    setErrorState(null);
+  }, [clearPendingTimeout]);
 
-  const setErrorWithTimeout = useCallback((error: string, timeout = 5000) => {
-    setError(error);
-    setTimeout(() => {
-      setError(null);
+  const setErrorWithTimeout = useCallback((nextError: string, timeout = 5000) => {
+    clearPendingTimeout();
+    setErrorState(nextError);
+    timeoutRef.current = setTimeout(() => {
+      timeoutRef.current = null;
+      setErrorState(null);
     }, timeout);
-  }, []);
+  }, [clearPendingTimeout]);
+
+  useEffect(() => {
+    return () => {
+      clearPendingTimeout();
+    };
+  }, [clearPendingTimeout]);
 
   return {
     error,

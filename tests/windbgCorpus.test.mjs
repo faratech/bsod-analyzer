@@ -300,3 +300,19 @@ test('an oversize result is trimmed to fit whatever field is large, and is not a
   assert.ok(Buffer.byteLength(JSON.stringify(ai)) <= MAX_ROW_BYTES);
   assert.equal(ai.report, '{"a":1}');
 });
+
+test('fitResult excludes metadata flags from bySize and verifies final row fits MAX_ROW_BYTES (#471)', () => {
+  const hugeMulti = {
+    ...result,
+    stdout: 'a'.repeat(5 * 1024 * 1024),
+    sections: { STEP_01: 'b'.repeat(5 * 1024 * 1024) },
+    parsed: { modules: [{ name: 'c'.repeat(5 * 1024 * 1024) }] }
+  };
+  const row = toInsertAllRow(buildCorpusRow({ ...job, result: hugeMulti }));
+  assert.ok(Buffer.byteLength(JSON.stringify(row), 'utf8') <= MAX_ROW_BYTES);
+  const parsed = JSON.parse(row.result);
+  assert.equal(parsed.stdout_omitted_for_size, true);
+  assert.ok(Array.isArray(parsed.omitted_for_size));
+  assert.ok(!parsed.omitted_for_size.includes('stdout_omitted_for_size'));
+  assert.ok(!parsed.omitted_for_size.includes('omitted_for_size'));
+});

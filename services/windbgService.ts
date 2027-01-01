@@ -60,6 +60,59 @@ const UPLOAD_RETRY_MAX_DELAY_MS = 30000;
 const MAX_CONSECUTIVE_POLL_FAILURES = 3;
 const DOWNLOAD_ATTEMPTS = 3;
 const DOWNLOAD_RETRY_DELAY_MS = 3000;
+// Per-request fetch timeouts (#462) so a stalled poll or download fails fast
+// and retries instead of hanging until the 11-minute outer budget fires.
+const STATUS_REQUEST_TIMEOUT_MS = 30_000;
+const DOWNLOAD_REQUEST_TIMEOUT_MS = 75_000;
+const MAX_TRACKED_ENTRIES = 500;
+
+function monotonicNow(): number {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+        return Math.max(0, performance.now());
+    }
+    return Math.max(0, Date.now());
+}
+
+function createRequestSignal(parentSignal: AbortSignal | undefined, timeoutMs: number): {
+    signal: AbortSignal;
+    didTimeout: () => boolean;
+    cleanup: () => void;
+} {
+    if (typeof AbortSignal !== 'undefined'
+        && typeof AbortSignal.timeout === 'function'
+        && typeof AbortSignal.any === 'function') {
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
+        const signal = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal;
+        return {
+            signal,
+            didTimeout: () => timeoutSignal.aborted && !parentSignal?.aborted,
+            cleanup: () => {}
+        };
+    }
+    const controller = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => controller.abort(parentSignal?.reason);
+    if (parentSignal?.aborted) {
+        controller.abort(parentSignal.reason);
+    } else {
+        parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(Object.assign(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`), {
+            name: 'TimeoutError',
+            code: 'REQUEST_TIMEOUT'
+        }));
+    }, timeoutMs);
+    return {
+        signal: controller.signal,
+        didTimeout: () => timedOut && !parentSignal?.aborted,
+        cleanup: () => {
+            clearTimeout(timer);
+            parentSignal?.removeEventListener('abort', onParentAbort);
+        }
+    };
+}
 
 export interface WinDBGUploadResponse {
     success: boolean;
@@ -203,6 +256,15 @@ export interface CachedAnalysisResponse {
 // download and cache reads succeed on whichever server instance answers.
 const fileHandles = new Map<string, string>();
 
+function rememberFileHandle(uid: string, handle: string): void {
+    fileHandles.delete(uid);
+    while (fileHandles.size >= MAX_TRACKED_ENTRIES) {
+        const oldest = fileHandles.keys().next().value;
+        if (oldest !== undefined) fileHandles.delete(oldest);
+    }
+    fileHandles.set(uid, handle);
+}
+
 export function getFileHandle(hash: string | undefined): string | undefined {
     return hash ? fileHandles.get(hash) : undefined;
 }
@@ -212,13 +274,27 @@ function handleQuery(hash: string): string {
     return handle ? `&h=${encodeURIComponent(handle)}` : '';
 }
 
-function requestJobStatus(uid: string, signal: AbortSignal): Promise<Response> {
-    // Cache-busting timestamp to prevent browser/CDN caching
-    return fetch(`/api/windbg/status?uid=${encodeURIComponent(uid)}${handleQuery(uid)}&_t=${Date.now()}`, {
-        credentials: 'include',
-        cache: 'no-store',
-        signal
-    });
+async function requestJobStatus(uid: string, signal: AbortSignal): Promise<{
+    response: Response;
+    cleanup: () => void;
+    didTimeout: () => boolean;
+}> {
+    const reqSig = createRequestSignal(signal, STATUS_REQUEST_TIMEOUT_MS);
+    try {
+        // Cache-busting timestamp to prevent browser/CDN caching
+        const response = await fetch(`/api/windbg/status?uid=${encodeURIComponent(uid)}${handleQuery(uid)}&_t=${Date.now()}`, {
+            credentials: 'include',
+            cache: 'no-store',
+            signal: reqSig.signal
+        });
+        return { response, cleanup: reqSig.cleanup, didTimeout: reqSig.didTimeout };
+    } catch (error) {
+        reqSig.cleanup();
+        if (reqSig.didTimeout()) {
+            throw Object.assign(new Error('Status check timed out'), { name: 'TimeoutError', code: 'REQUEST_TIMEOUT' });
+        }
+        throw error;
+    }
 }
 
 // Hashes of files whose accepted job this page has not seen finish or fail: a
@@ -226,20 +302,60 @@ function requestJobStatus(uid: string, signal: AbortSignal): Promise<Response> {
 // running upstream, and uploading the file again would queue a second one.
 const unfinishedJobs = new Set<string>();
 
-// The uid of such a job for `file`, or null when the file has to be uploaded:
-// none is known, it failed meanwhile, or the server refuses it (another
-// session, expired handle, job gone).
-async function findUnfinishedJob(file: File, signal: AbortSignal): Promise<string | null> {
+function rememberUnfinishedJob(uid: string): void {
+    unfinishedJobs.delete(uid);
+    while (unfinishedJobs.size >= MAX_TRACKED_ENTRIES) {
+        const oldest = unfinishedJobs.values().next().value;
+        if (oldest !== undefined) unfinishedJobs.delete(oldest);
+    }
+    unfinishedJobs.add(uid);
+}
+
+// The uid (and already-fetched status, when available) of an unfinished job
+// for `file`, or null when the file has to be uploaded: none is known, it
+// failed meanwhile, or the server refuses it (another session, expired handle,
+// job gone). Refreshes expired sessions on 401 before dropping the uid (#464).
+async function findUnfinishedJob(
+    file: File,
+    signal: AbortSignal,
+    precomputedUid?: string
+): Promise<{ uid: string; statusResult?: WinDBGStatusResponse } | null> {
     if (unfinishedJobs.size === 0) return null;
-    const uid = await generateFileHash(file);
+    const uid = precomputedUid || await generateFileHash(file);
+    if (signal.aborted) throw createCancelledError();
     if (!unfinishedJobs.has(uid)) return null;
     try {
-        const response = await requestJobStatus(uid, signal);
-        if (TRANSIENT_HTTP_STATUSES.has(response.status)) return uid;
-        const result: WinDBGStatusResponse | null = response.ok ? await response.json() : null;
-        if (result?.success && result.data?.status !== 'failed') return uid;
-    } catch {
-        return uid; // a network blip or a cancel: the poll loop handles both
+        let req = await requestJobStatus(uid, signal);
+        try {
+            if (req.response.status === 401) {
+                let errorData: any = {};
+                try { errorData = await req.response.json(); } catch {}
+                req.cleanup();
+                if (handleSessionError(errorData)) {
+                    const refreshed = await initializeSession(true);
+                    if (refreshed) {
+                        req = await requestJobStatus(uid, signal);
+                    } else {
+                        throw createSessionLostError();
+                    }
+                } else if (isSessionLost(errorData)) {
+                    throw createSessionLostError();
+                } else {
+                    return { uid };
+                }
+            }
+            if (TRANSIENT_HTTP_STATUSES.has(req.response.status)) return { uid };
+            const result: WinDBGStatusResponse | null = req.response.ok ? await req.response.json() : null;
+            if (result?.success && result.data?.status !== 'failed') {
+                return { uid, statusResult: result };
+            }
+        } finally {
+            req.cleanup();
+        }
+    } catch (error) {
+        if (signal.aborted) throw createCancelledError();
+        if ((error as { code?: string })?.code === 'TURNSTILE_REQUIRED') throw error;
+        return { uid }; // a network blip or per-request timeout: the poll loop handles retries
     }
     unfinishedJobs.delete(uid);
     return null;
@@ -418,10 +534,11 @@ function createCancelledError(): Error & { code: string } {
 export async function uploadToWinDBG(
     file: File,
     onUploadProgress?: (percent: number) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    precomputedUid?: string
 ): Promise<WinDBGUploadResponse> {
-    // Use file hash as UID for deterministic caching
-    const uid = await generateFileHash(file);
+    // Use file hash as UID for deterministic caching (reuse hash if already computed)
+    const uid = precomputedUid || await generateFileHash(file);
 
     console.log(`[WinDBG] Uploading ${file.name} with file hash UID: ${uid}`);
 
@@ -558,7 +675,7 @@ export async function uploadToWinDBG(
     }
 
     if (result.data?.handle) {
-        fileHandles.set(uid, result.data.handle);
+        rememberFileHandle(uid, result.data.handle);
     }
 
     // Handle cached response - always preserve the locally computed uid as the
@@ -583,62 +700,80 @@ export async function downloadAnalysis(uid: string, signal?: AbortSignal): Promi
 }> {
     console.log(`[WinDBG] Downloading analysis for UID: ${uid}`);
 
-    const fetchDownload = async (): Promise<Response> => {
+    const fetchDownload = async (): Promise<{ response: Response; cleanup: () => void; didTimeout: () => boolean }> => {
         for (let attempt = 1; ; attempt++) {
+            const reqSig = createRequestSignal(signal, DOWNLOAD_REQUEST_TIMEOUT_MS);
             try {
                 const response = await fetch(`/api/windbg/download?uid=${encodeURIComponent(uid)}${handleQuery(uid)}`, {
                     credentials: 'include',
-                    signal
+                    signal: reqSig.signal
                 });
                 if (!TRANSIENT_HTTP_STATUSES.has(response.status) || attempt >= DOWNLOAD_ATTEMPTS) {
-                    return response;
+                    return { response, cleanup: reqSig.cleanup, didTimeout: reqSig.didTimeout };
                 }
+                reqSig.cleanup();
                 console.warn(`[WinDBG] Download attempt ${attempt} got HTTP ${response.status}, retrying...`);
             } catch (error) {
+                const timedOutAttempt = reqSig.didTimeout();
+                reqSig.cleanup();
                 if (signal?.aborted) throw createCancelledError();
-                if (attempt >= DOWNLOAD_ATTEMPTS) throw error;
-                console.warn(`[WinDBG] Download attempt ${attempt} failed, retrying...`, error);
+                const attemptError = timedOutAttempt
+                    ? Object.assign(new Error('Download timed out'), { name: 'TimeoutError', code: 'REQUEST_TIMEOUT' })
+                    : error;
+                if (attempt >= DOWNLOAD_ATTEMPTS) throw attemptError;
+                console.warn(`[WinDBG] Download attempt ${attempt} failed, retrying...`, attemptError);
             }
             await sleep(DOWNLOAD_RETRY_DELAY_MS, signal);
             if (signal?.aborted) throw createCancelledError();
         }
     };
 
-    let response = await fetchDownload();
-
-    // Handle session expiry during download
-    if (response.status === 401) {
-        let errorData: any = {};
-        try { errorData = await response.json(); } catch {}
-        if (handleSessionError(errorData)) {
-            console.log('[WinDBG] Session expired during download, re-initializing...');
-            const refreshed = await initializeSession(true);
-            if (refreshed) {
-                response = await fetchDownload();
-            } else {
+    let req = await fetchDownload();
+    try {
+        // Handle session expiry during download
+        if (req.response.status === 401) {
+            let errorData: any = {};
+            try { errorData = await req.response.json(); } catch {}
+            req.cleanup();
+            if (handleSessionError(errorData)) {
+                console.log('[WinDBG] Session expired during download, re-initializing...');
+                const refreshed = await initializeSession(true);
+                if (refreshed) {
+                    req = await fetchDownload();
+                } else {
+                    throw createSessionLostError();
+                }
+            } else if (isSessionLost(errorData)) {
                 throw createSessionLostError();
             }
-        } else if (isSessionLost(errorData)) {
-            throw createSessionLostError();
         }
+
+        if (!req.response.ok) {
+            throw Object.assign(new Error(`Download failed with HTTP ${req.response.status}`), {
+                status: req.response.status
+            });
+        }
+
+        const result: WinDBGDownloadResponse = await req.response.json();
+
+        if (!result.success || !result.analysisText) {
+            throw new Error(result.error || 'Download failed');
+        }
+
+        console.log(`[WinDBG] Downloaded ${result.analysisText.length} bytes of analysis; AI signal ${result.analysisSignalText?.length || 0} bytes`);
+        return {
+            analysisText: result.analysisText,
+            analysisSignalText: result.analysisSignalText,
+            structured: result.structured
+        };
+    } catch (error) {
+        if (req.didTimeout() && !signal?.aborted) {
+            throw Object.assign(new Error('Download timed out'), { name: 'TimeoutError', code: 'REQUEST_TIMEOUT' });
+        }
+        throw error;
+    } finally {
+        req.cleanup();
     }
-
-    if (!response.ok) {
-        throw new Error(`Download failed with HTTP ${response.status}`);
-    }
-
-    const result: WinDBGDownloadResponse = await response.json();
-
-    if (!result.success || !result.analysisText) {
-        throw new Error(result.error || 'Download failed');
-    }
-
-    console.log(`[WinDBG] Downloaded ${result.analysisText.length} bytes of analysis; AI signal ${result.analysisSignalText?.length || 0} bytes`);
-    return {
-        analysisText: result.analysisText,
-        analysisSignalText: result.analysisSignalText,
-        structured: result.structured
-    };
 }
 
 /**
@@ -684,19 +819,30 @@ export async function analyzeWithWinDBG(
             controller.abort();
         }, ms);
     };
-    const uploadDeadline = Date.now() + uploadPhaseBudgetMs(file.size);
+    const uploadDeadline = monotonicNow() + uploadPhaseBudgetMs(file.size);
     armTimeout(uploadPhaseBudgetMs(file.size));
 
     const analysisPromise = (async (): Promise<WinDBGAnalysisResult> => {
     try {
         // Stage 1: Upload, unless an earlier run's job for this file still runs
         let uploadResult: WinDBGUploadResponse | null = null;
-        const unfinishedUid = await findUnfinishedJob(file, runSignal);
-        if (unfinishedUid) {
+        let resumedStatusResult: WinDBGStatusResponse | null = null;
+        const precomputedUid = unfinishedJobs.size > 0 ? await generateFileHash(file) : undefined;
+        if (runSignal.aborted) throw createCancelledError();
+        const unfinished = await findUnfinishedJob(file, runSignal, precomputedUid);
+        if (unfinished) {
             console.log('[WinDBG] Resuming the job already accepted for this file');
+            resumedStatusResult = unfinished.statusResult || null;
             uploadResult = {
                 success: true,
-                data: { uid: unfinishedUid, filename: file.name, size: file.size, status: 'pending', total_pending: 0 }
+                data: {
+                    uid: unfinished.uid,
+                    filename: file.name,
+                    size: file.size,
+                    status: resumedStatusResult?.data?.status || 'pending',
+                    queue_position: resumedStatusResult?.data?.queue_position,
+                    total_pending: 0
+                }
             };
         } else {
             onProgress?.('uploading', `Uploading ${file.name} to WinDBG server...`);
@@ -705,7 +851,7 @@ export async function analyzeWithWinDBG(
         let retryableRetries = 0;
         while (!uploadResult) {
             try {
-                uploadResult = await uploadToWinDBG(file, onUploadProgress, runSignal);
+                uploadResult = await uploadToWinDBG(file, onUploadProgress, runSignal, precomputedUid);
                 break;
             } catch (error) {
                 // Busy (the per-instance cap, #314) and retryable answers both
@@ -718,7 +864,7 @@ export async function analyzeWithWinDBG(
                 const delayMs = uploadRetryDelayMs(error);
                 // A wait that cannot end inside the upload-phase budget only
                 // ends in that budget's timeout: fall back now instead.
-                if (Date.now() + delayMs >= uploadDeadline) {
+                if (monotonicNow() + delayMs >= uploadDeadline) {
                     throw error;
                 }
                 const waitSeconds = Math.round(delayMs / 1000);
@@ -770,76 +916,112 @@ export async function analyzeWithWinDBG(
         }
 
         const uid = uploadResult.data.uid;
-        unfinishedJobs.add(uid);
+        rememberUnfinishedJob(uid);
 
         // Stage 2: Poll for completion
         // Same rule as the poll loop: 0 or a missing position means unknown (#271).
         const initialQueuePos = uploadResult.data.queue_position;
-        onProgress?.('queued', initialQueuePos !== undefined && initialQueuePos > 0
-            ? `Queued for analysis (position ${initialQueuePos})`
-            : 'Waiting for WinDBG server...');
-
-        let lastStatus = 'pending';
+        const pollStartedAt = monotonicNow();
+        const polledMs = () => Math.max(0, monotonicNow() - pollStartedAt);
+        let lastStatus = resumedStatusResult?.data?.status || 'pending';
         let statusResult: WinDBGStatusResponse | null = null;
-        const pollStartedAt = Date.now();
-        const polledMs = () => Date.now() - pollStartedAt;
         let attempts = 0;
         let authRefreshes = 0;
         const MAX_AUTH_REFRESHES = 2; // hard cap that never replenishes
         let consecutiveFailures = 0;
+        let wakeCheckPending = false;
 
-        while (polledMs() < POLL_BUDGET_MS) {
+        if (resumedStatusResult?.data?.status === 'completed') {
+            // findUnfinishedJob already observed completion: go straight to download (#464).
+            statusResult = resumedStatusResult;
+        } else if (resumedStatusResult?.data?.status === 'processing') {
+            onProgress?.('processing', 'WinDBG is analyzing your dump file...');
+            await sleep(FAST_POLL_INTERVAL_MS, runSignal);
+            if (runSignal.aborted) throw createCancelledError();
+        } else if (resumedStatusResult?.data?.status === 'pending') {
+            if (initialQueuePos !== undefined && initialQueuePos > 0) {
+                onProgress?.('queued', `Queued for analysis (position ${initialQueuePos}) — 0s elapsed`);
+            } else {
+                onProgress?.('queued', 'Waiting for WinDBG server... (0s)');
+            }
+            await sleep(FAST_POLL_INTERVAL_MS, runSignal);
+            if (runSignal.aborted) throw createCancelledError();
+        } else {
+            onProgress?.('queued', initialQueuePos !== undefined && initialQueuePos > 0
+                ? `Queued for analysis (position ${initialQueuePos})`
+                : 'Waiting for WinDBG server...');
+        }
+
+        while (!statusResult && (polledMs() < POLL_BUDGET_MS || wakeCheckPending)) {
+            wakeCheckPending = false;
             attempts++;
             if (timedOut) {
                 throw new Error('WinDBG analysis timed out - stopping background polling');
             }
-            // Cancelled runs stop cooperatively at the next poll boundary (the
-            // poll-interval sleep is not abort-woken; ≤POLL_INTERVAL_MS of zombie
-            // polling is acceptable, minutes of it is not).
+            // Cancelled runs wake the poll-interval sleep immediately via
+            // runSignal and exit at this boundary (#464).
             if (runSignal.aborted) {
                 throw createCancelledError();
             }
             console.log(`[WinDBG] Polling attempt ${attempts}...`);
 
-            let response: Response;
+            let req: { response: Response; cleanup: () => void; didTimeout: () => boolean };
             try {
-                response = await requestJobStatus(uid, runSignal);
+                req = await requestJobStatus(uid, runSignal);
             } catch (error) {
                 if (runSignal.aborted) throw createCancelledError();
-                // Network blip: the upstream job keeps running, so poll again.
+                // Network blip or per-request status timeout: the upstream job
+                // keeps running, so poll again.
                 if (++consecutiveFailures > MAX_CONSECUTIVE_POLL_FAILURES) throw error;
                 console.warn(`[WinDBG] Poll network error (${consecutiveFailures}/${MAX_CONSECUTIVE_POLL_FAILURES}), retrying...`, error);
                 await sleep(POLL_INTERVAL_MS, runSignal);
                 continue;
             }
 
-            console.log(`[WinDBG] Poll response status: ${response.status}`);
+            let response: Response;
+            let result: WinDBGStatusResponse | null = null;
+            try {
+                response = req.response;
+                console.log(`[WinDBG] Poll response status: ${response.status}`);
 
-            if (TRANSIENT_HTTP_STATUSES.has(response.status) && ++consecutiveFailures <= MAX_CONSECUTIVE_POLL_FAILURES) {
-                console.warn(`[WinDBG] Poll got HTTP ${response.status} (${consecutiveFailures}/${MAX_CONSECUTIVE_POLL_FAILURES}), retrying...`);
-                await sleep(POLL_INTERVAL_MS, runSignal);
-                continue;
-            }
-
-            if (!response.ok) {
-                if (response.status === 401 && authRefreshes < MAX_AUTH_REFRESHES) {
-                    let errorData: any = {};
-                    try { errorData = await response.json(); } catch {}
-                    if (handleSessionError(errorData)) {
-                        console.log('[WinDBG] Session expired during poll, re-initializing...');
-                        const refreshed = await initializeSession(true);
-                        if (refreshed) {
-                            authRefreshes++;
-                            continue;
-                        }
-                    }
-                    if (isSessionLost(errorData)) throw createSessionLostError();
+                if (TRANSIENT_HTTP_STATUSES.has(response.status) && ++consecutiveFailures <= MAX_CONSECUTIVE_POLL_FAILURES) {
+                    console.warn(`[WinDBG] Poll got HTTP ${response.status} (${consecutiveFailures}/${MAX_CONSECUTIVE_POLL_FAILURES}), retrying...`);
+                    await sleep(POLL_INTERVAL_MS, runSignal);
+                    continue;
                 }
-                throw new Error(`Status check failed with HTTP ${response.status}`);
-            }
 
-            consecutiveFailures = 0;
-            const result: WinDBGStatusResponse = await response.json();
+                if (!response.ok) {
+                    if (response.status === 401 && authRefreshes < MAX_AUTH_REFRESHES) {
+                        let errorData: any = {};
+                        try { errorData = await response.json(); } catch {}
+                        if (handleSessionError(errorData)) {
+                            console.log('[WinDBG] Session expired during poll, re-initializing...');
+                            const refreshed = await initializeSession(true);
+                            if (refreshed) {
+                                authRefreshes++;
+                                continue;
+                            }
+                        }
+                        if (isSessionLost(errorData)) throw createSessionLostError();
+                    }
+                    throw new Error(`Status check failed with HTTP ${response.status}`);
+                }
+
+                consecutiveFailures = 0;
+                result = await response.json();
+            } catch (error) {
+                if (req.didTimeout() && !runSignal.aborted) {
+                    if (++consecutiveFailures > MAX_CONSECUTIVE_POLL_FAILURES) {
+                        throw Object.assign(new Error('Status check timed out'), { name: 'TimeoutError', code: 'REQUEST_TIMEOUT' });
+                    }
+                    await sleep(POLL_INTERVAL_MS, runSignal);
+                    continue;
+                }
+                throw error;
+            } finally {
+                req.cleanup();
+            }
+            if (!result) continue;
             console.log(`[WinDBG] Poll result:`, result.data?.status);
 
             if (!result.success) {
@@ -881,7 +1063,15 @@ export async function analyzeWithWinDBG(
                 throw failure;
             }
 
-            await sleep(polledMs() < FAST_POLL_WINDOW_MS ? FAST_POLL_INTERVAL_MS : POLL_INTERVAL_MS, runSignal);
+            const sleepMs = polledMs() < FAST_POLL_WINDOW_MS ? FAST_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
+            const beforeSleep = monotonicNow();
+            await sleep(sleepMs, runSignal);
+            const actualSleep = Math.max(0, monotonicNow() - beforeSleep);
+            // If the system slept or throttled the tab past the poll budget,
+            // perform one fresh status check before timing out (#463).
+            if (!runSignal.aborted && !timedOut && polledMs() >= POLL_BUDGET_MS && actualSleep > sleepMs + 5000) {
+                wakeCheckPending = true;
+            }
         }
 
         if (!statusResult) {
@@ -896,10 +1086,20 @@ export async function analyzeWithWinDBG(
             throw createCancelledError();
         }
         onProgress?.('downloading', 'Downloading WinDBG analysis...');
-        const downloadedAnalysis = await downloadAnalysis(uid, runSignal).finally(() => {
-            // Over either way, unless this run was stopped during the download.
-            if (!runSignal.aborted) unfinishedJobs.delete(uid);
-        });
+        let downloadedAnalysis;
+        try {
+            downloadedAnalysis = await downloadAnalysis(uid, runSignal);
+        } catch (downloadError) {
+            // Keep uid in unfinishedJobs on transient 5xx/network errors so a
+            // retry skips re-upload and downloads the completed job; delete
+            // only on terminal 4xx failures (#464).
+            const status = (downloadError as { status?: number })?.status;
+            if (typeof status === 'number' && status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429) {
+                unfinishedJobs.delete(uid);
+            }
+            throw downloadError;
+        }
+        unfinishedJobs.delete(uid);
 
         onProgress?.('complete', 'WinDBG analysis complete');
 

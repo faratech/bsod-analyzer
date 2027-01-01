@@ -167,10 +167,10 @@ export function isExternalJobUid(uid) {
   return typeof uid === 'string' && uid.startsWith(UID_PREFIX);
 }
 
-// Upstream job failures caused by the dump itself: cdb could not analyze it,
-// or WinDbg-API could not read the upload. Submitting it again fails the same
-// way, so such a failure keeps handing its uid to resubmissions.
-const DUMP_FAILURE_CATEGORIES = new Set(['cdb', 'upload']);
+// Upstream job failures caused by the dump itself: cdb could not analyze it.
+// Upload/storage failures are transient service-side issues and should be
+// resubmittable (#451).
+const DUMP_FAILURE_CATEGORIES = new Set(['cdb']);
 
 // True when a new submission of the dump may succeed where this job failed
 // (issue #329): the upstream job failed for a server-side reason (worker,
@@ -185,8 +185,8 @@ export function isResubmittableFailure(category, detail) {
 
 // The per-instance map of recent /api/analyze submissions (fileHash ->
 // { uid, expiresAt }) that hands a resubmission of a dump the job already
-// running for it.
-export function createExternalSubmissionReuse({ recent, codec, now = Date.now }) {
+// running for it, optionally backed by a shared KV adapter (#454).
+export function createExternalSubmissionReuse({ recent, codec, now = Date.now, shared = null }) {
   function entryJob(fileHash) {
     const entry = recent.get(fileHash);
     if (!entry) return null;
@@ -213,20 +213,44 @@ export function createExternalSubmissionReuse({ recent, codec, now = Date.now })
     reissue,
 
     // The uid for a resubmission of fileHash while its earlier submission's
-    // job is still recent, or null.
+    // job is still recent, or null (synchronous local-map check).
     lookup(fileHash, meta) {
       const entry = recent.get(fileHash);
       if (!entry || entry.expiresAt <= now()) return null;
       return reissue(entry.uid, meta);
     },
 
+    // Cross-instance lookup: checks local map first, then the optional shared
+    // KV store (#454).
+    async lookupAsync(fileHash, meta) {
+      const local = this.lookup(fileHash, meta);
+      if (local) return local;
+      if (!shared) return null;
+      const stored = await shared.get(fileHash).catch(() => null);
+      if (!stored?.uid || !(stored.expiresAt > now())) return null;
+      recent.set(fileHash, { uid: stored.uid, expiresAt: stored.expiresAt });
+      return reissue(stored.uid, meta);
+    },
+
     // Drops the entry for job's dump while it still points at job's upstream
     // job (a newer submission of the dump keeps its own entry).
     forget(job) {
-      if (!recent.has(job.fileHash)) return;
-      const current = entryJob(job.fileHash);
-      if (!current || (current.upstreamJobId || null) === (job.upstreamJobId || null)) {
-        recent.delete(job.fileHash);
+      if (recent.has(job.fileHash)) {
+        const current = entryJob(job.fileHash);
+        if (!current || (current.upstreamJobId || null) === (job.upstreamJobId || null)) {
+          recent.delete(job.fileHash);
+        }
+      }
+      if (shared) {
+        shared.get(job.fileHash)
+          .then(stored => {
+            if (!stored?.uid) return;
+            const parsed = codec.parse(stored.uid, now());
+            if (!parsed || (parsed.upstreamJobId || null) === (job.upstreamJobId || null)) {
+              return shared.del(job.fileHash);
+            }
+          })
+          .catch(() => {});
       }
     }
   };
@@ -234,6 +258,10 @@ export function createExternalSubmissionReuse({ recent, codec, now = Date.now })
 
 export function createExternalJobResolver({
   getUpstreamJob,
+  // Optional lightweight status poll (e.g. ?view=status, #471); when supplied,
+  // getUpstreamJob is only called once the job reaches 'completed' without a
+  // result body.
+  getUpstreamStatus = null,
   mapUpstreamStatus,
   extractAnalysis,
   loadCachedAnalysis,
@@ -252,10 +280,17 @@ export function createExternalJobResolver({
   // resubmissions of the dump (issue #329). Pollers of the uid still get the
   // failure.
   onFailed = () => {},
+  // Optional shared KV store (server/sharedCounters.js kvStore) for
+  // cross-instance coordination of unreachableSince, degradedSince/retries,
+  // and recorded flags (#454).
+  sharedState = null,
   // How long a job waits for an upstream or cache that does not answer and for
   // the AI report. A job the upstream still has queued or running is not
   // bound by it: it stays processing for as long as its uid is valid (#440).
   deadlineMs = 15 * 60 * 1000,
+  // How long degraded AI reports are retried from the first degraded attempt
+  // (parallel to unreachableSince; clamped by uid lifetime, #461).
+  aiRetryDeadlineMs = deadlineMs,
   resultTtlMs = 2 * 60 * 60 * 1000,
   // How often a degraded report's AI step is retried, and how long a degraded
   // result finalized at the deadline stays memoized (issue #256).
@@ -270,6 +305,8 @@ export function createExternalJobResolver({
   // Analysis whose report came back degraded, kept so a retry re-runs only the
   // AI step (stats and corpus are recorded once): jobKey -> { analysis, retryAt, expiresAt }
   const degradedRetries = new Map();
+  // First degraded AI attempt timestamp per job key (#461).
+  const degradedSince = new Map(); // jobKey -> firstDegradedAt
   // Jobs whose stats and corpus row were recorded here (issue #202): a report
   // that throws, or a degraded one whose memo expired, sends a later poll back
   // through the upstream fetch.
@@ -277,6 +314,7 @@ export function createExternalJobResolver({
   // Jobs whose last upstream check failed: jobKey -> when the outage began.
   const unreachableSince = new Map();
   const jobKey = job => `${job.fileHash}\u0000${job.upstreamJobId || ''}`;
+  const stateTtlMs = Math.max(resultTtlMs, deadlineMs, aiRetryDeadlineMs);
 
   function completed(job, report, relatedThreads = []) {
     return { status: 'completed', report, relatedThreads, processingTime: Math.max(0, (now() - job.acceptedAt) / 1000) };
@@ -294,24 +332,47 @@ export function createExternalJobResolver({
   }
 
   async function reportFrom(job, analysis, context) {
-    const report = await generateReport(job, analysis, context);
     const key = jobKey(job);
+    const uidDeadline = job.acceptedAt + stateTtlMs;
+    if (sharedState && !degradedSince.has(key)) {
+      const stored = await sharedState.get(`deg:${key}`).catch(() => null);
+      if (Number.isFinite(stored?.since)) {
+        degradedSince.set(key, stored.since);
+        const retryUntil = Math.min(stored.since + aiRetryDeadlineMs, uidDeadline);
+        if (Number.isFinite(stored.retryAt) && now() < stored.retryAt && now() < retryUntil) {
+          degradedRetries.set(key, { analysis, retryAt: stored.retryAt, expiresAt: retryUntil });
+          return { status: 'processing' };
+        }
+      }
+    }
+
+    const report = await generateReport(job, analysis, context);
     if (report?.aiAvailable === false) {
-      // A transient AI failure (issue #256): keep the job processing and retry
-      // the AI step on a later poll; only the deadline finalizes the degraded
-      // report.
-      if (now() - job.acceptedAt < deadlineMs) {
+      // A transient AI failure (issues #256, #461): track from the first
+      // degraded attempt so jobs that spent >15m queued in WinDbg still get
+      // AI retries, bounded by aiRetryDeadlineMs and the uid lifetime.
+      let firstDegraded = degradedSince.get(key);
+      if (firstDegraded === undefined) {
+        firstDegraded = now();
+        degradedSince.set(key, firstDegraded);
+      }
+      const retryUntil = Math.min(firstDegraded + aiRetryDeadlineMs, uidDeadline);
+      if (now() < retryUntil) {
+        const retryAt = now() + degradedRetryMs;
         degradedRetries.set(key, {
           analysis,
-          retryAt: now() + degradedRetryMs,
-          expiresAt: job.acceptedAt + deadlineMs
+          retryAt,
+          expiresAt: retryUntil
         });
+        sharedState?.set(`deg:${key}`, { since: firstDegraded, retryAt }, Math.max(1000, retryUntil - now())).catch(() => {});
         logger.warn?.('analyze.report_degraded', { uid: job.uid.slice(0, 24), retryInMs: degradedRetryMs });
         return { status: 'processing' };
       }
       onDegraded(job);
     }
     degradedRetries.delete(key);
+    degradedSince.delete(key);
+    sharedState?.del(`deg:${key}`).catch(() => {});
     let relatedThreads = [];
     try {
       const found = await findRelated(job, analysis, report);
@@ -323,9 +384,10 @@ export function createExternalJobResolver({
   }
 
   async function advance(job, context) {
-    const retry = degradedRetries.get(jobKey(job));
+    const key = jobKey(job);
+    const retry = degradedRetries.get(key);
     if (retry) {
-      if (now() < retry.retryAt && now() - job.acceptedAt < deadlineMs) return { status: 'processing' };
+      if (now() < retry.retryAt && now() < retry.expiresAt) return { status: 'processing' };
       return await reportFrom(job, retry.analysis, context);
     }
 
@@ -343,13 +405,28 @@ export function createExternalJobResolver({
 
     let upstream;
     try {
-      upstream = await getUpstreamJob(job.upstreamJobId);
-      unreachableSince.delete(jobKey(job));
+      if (getUpstreamStatus) {
+        upstream = await getUpstreamStatus(job.upstreamJobId);
+        const pollStatus = mapUpstreamStatus(upstream?.status);
+        if (pollStatus === 'completed' && !upstream?.result) {
+          upstream = await getUpstreamJob(job.upstreamJobId);
+        }
+      } else {
+        upstream = await getUpstreamJob(job.upstreamJobId);
+      }
+      unreachableSince.delete(key);
+      sharedState?.del(`unreach:${key}`).catch(() => {});
     } catch (error) {
       if (isPermanentUpstreamError(error)) return failed(job, 'permanent_upstream_error', error.message);
       // The age of the job says nothing here: it may have run fine until now (#440).
-      const since = unreachableSince.get(jobKey(job)) ?? now();
-      unreachableSince.set(jobKey(job), since);
+      let since = unreachableSince.get(key);
+      if (since === undefined && sharedState) {
+        const stored = await sharedState.get(`unreach:${key}`).catch(() => null);
+        if (Number.isFinite(stored)) since = stored;
+      }
+      if (since === undefined) since = now();
+      unreachableSince.set(key, since);
+      sharedState?.set(`unreach:${key}`, since, stateTtlMs).catch(() => {});
       if (now() - since >= deadlineMs) return failed(job, 'deadline_exceeded', error.message);
       throw error; // transient: the client's next poll retries
     }
@@ -361,10 +438,15 @@ export function createExternalJobResolver({
     const analysis = extractAnalysis(upstream);
     if (!analysis?.analysisText) return failed(job, 'empty_analysis');
     await cacheAnalysis(job.fileHash, analysis);
-    const key = jobKey(job);
-    if (!recorded.has(key)) {
+    let alreadyRecorded = recorded.has(key);
+    if (!alreadyRecorded && sharedState) {
+      alreadyRecorded = Boolean(await sharedState.get(`rec:${key}`).catch(() => null));
+      if (alreadyRecorded) recorded.set(key, now() + stateTtlMs);
+    }
+    if (!alreadyRecorded) {
       // Outlasts the uid, which answers polls for at most this long.
-      recorded.set(key, now() + Math.max(resultTtlMs, deadlineMs));
+      recorded.set(key, now() + stateTtlMs);
+      sharedState?.set(`rec:${key}`, 1, stateTtlMs).catch(() => {});
       recordStats(job, analysis);
       recordCorpus(job, upstream);
     }
@@ -413,11 +495,14 @@ export function createExternalJobResolver({
     for (const [key, retry] of degradedRetries) {
       if (retry.expiresAt + degradedRetryMs <= at) degradedRetries.delete(key);
     }
+    for (const [key, since] of degradedSince) {
+      if (since + stateTtlMs <= at) degradedSince.delete(key);
+    }
     for (const [key, expiresAt] of recorded) {
       if (expiresAt <= at) recorded.delete(key);
     }
     for (const [key, since] of unreachableSince) {
-      if (since + Math.max(resultTtlMs, deadlineMs) <= at) unreachableSince.delete(key);
+      if (since + stateTtlMs <= at) unreachableSince.delete(key);
     }
   }
 

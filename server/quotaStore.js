@@ -11,12 +11,18 @@
 // quota errors also latch its route off (markExhausted). Counts reset when an
 // instance restarts, which hourly/daily windows tolerate.
 
-export function createSessionQuotaStore() {
+export function createSessionQuotaStore({ maxEntries = 50_000 } = {}) {
   const entries = new Map(); // quotaKey -> { requests, tokens, refunds, resetTime }
 
   function windowFor(quotaKey, windowSeconds, now) {
     const entry = entries.get(quotaKey);
     if (entry && now <= entry.resetTime) return entry;
+    if (!entry && entries.size >= maxEntries) {
+      prune(now);
+      while (entries.size >= maxEntries) {
+        entries.delete(entries.keys().next().value);
+      }
+    }
     const fresh = { requests: 0, tokens: 0, refunds: 0, resetTime: now + windowSeconds * 1000 };
     entries.set(quotaKey, fresh);
     return fresh;

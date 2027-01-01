@@ -146,8 +146,10 @@ function is32BitKernelDump(buffer) {
 }
 
 function validatePathEntry(entryPath, maxDepth = FILE_LIMITS.maxPathDepth) {
-  const normalized = String(entryPath || '').replace(/\\/g, '/');
-  if (!normalized || normalized.startsWith('/') || normalized.includes('\0')) return false;
+  const raw = String(entryPath || '');
+  if (/[\x00-\x1f\x7f]/.test(raw)) return false;
+  const normalized = raw.replace(/\\/g, '/');
+  if (!normalized || normalized.startsWith('/')) return false;
   const parts = normalized.split('/').filter(Boolean);
   if (parts.some(part => part === '..' || part === '.')) return false;
   return parts.length <= maxDepth;

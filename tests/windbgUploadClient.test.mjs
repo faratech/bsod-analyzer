@@ -657,9 +657,16 @@ test('the upload carries its file hash so the server can admit a join before rea
 
 test('a busy wait that would outlast the upload-phase budget falls back at once instead of re-uploading (#338)', async t => {
   const realNow = Date.now;
+  const realPerfNow = globalThis.performance?.now?.bind(globalThis.performance);
   let offset = 0;
   Date.now = () => realNow() + offset;
-  t.after(() => { Date.now = realNow; });
+  if (globalThis.performance && realPerfNow) {
+    globalThis.performance.now = () => realPerfNow() + offset;
+  }
+  t.after(() => {
+    Date.now = realNow;
+    if (globalThis.performance && realPerfNow) globalThis.performance.now = realPerfNow;
+  });
   const { clock, state, outcome } = await startAnalysis(t);
   let settled = null;
   outcome.then(v => { settled = v; });

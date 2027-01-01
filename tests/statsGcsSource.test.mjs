@@ -51,14 +51,18 @@ test('a missing or empty live export is an error, never an all-zero snapshot (is
   await assert.rejects(createGcsStatsSource({ reader: reader({ [STATS_FILES.live]: [{ generated_at: 'x' }] }) }).load(), /live stats export/);
 });
 
-test('a cold instance with no live export answers null instead of memoizing zeros (issue #250)', async () => {
+test('a cold instance with no live export answers null instead of memoizing zeros (issue #250, #467)', async () => {
   let files = {};
+  let clock = 1_000_000;
   const source = createGcsStatsSource({ reader: { read: async path => reader(files).read(path) } });
-  const store = createStatsStore({ source, emit: () => {} });
+  const store = createStatsStore({ source, emit: () => {}, now: () => clock });
   assert.equal(await store.buildSnapshot(), null, 'the route answers 503 rather than a confident zero');
-  assert.equal(store.getSnapshot(), null, 'nothing is memoized, so the next request retries');
+  assert.equal(store.getSnapshot(), null, 'nothing is memoized');
 
   files = { [STATS_FILES.live]: [{ aggregates: JSON.stringify(live) }] };
+  // Inside the 30s failure cooldown (#467), buildSnapshot skips hammering the source.
+  assert.equal(await store.buildSnapshot(), null);
+  clock += 31_000;
   const snapshot = await store.buildSnapshot();
   assert.equal(snapshot.totals.analyses, 3);
 });

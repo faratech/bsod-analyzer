@@ -188,96 +188,74 @@ class MemoryPatternAnalyzer {
     }
     
     /**
-     * Detect uninitialized memory patterns
+     * Detect uninitialized memory patterns in a single pass.
      */
     private detectUninitializedMemory(): CorruptionIndicator[] {
         const indicators: CorruptionIndicator[] = [];
-        
+
         // Ensure buffer is properly aligned for Uint32Array
-        const alignedLength = Math.floor(this.buffer.byteLength / 4) * 4;
-        if (alignedLength < 4) return indicators; // Buffer too small
-        
-        const uint32Array = new Uint32Array(this.buffer, 0, Math.floor(this.buffer.byteLength / 4));
-        
-        const uninitPatterns = [
+        const wordCount = Math.floor(this.buffer.byteLength / 4);
+        if (wordCount < 64) return indicators; // Need at least 256 bytes for a match
+
+        const uint32Array = new Uint32Array(this.buffer, 0, wordCount);
+        const uninitPatterns = new Set([
             0xCDCDCDCD, // Uninitialized heap (debug)
             0xCCCCCCCC, // Uninitialized stack (debug)
             0xBAADF00D, // Bad food - uninitialized
             0x00000000, // Zeros (if extensive)
             0xFFFFFFFF, // All ones (if extensive)
-        ];
+        ]);
 
-        for (const pattern of uninitPatterns) {
-            if (indicators.length >= MemoryPatternAnalyzer.MAX_INDICATORS) break;
-            let maxConsecutive = 0;
-            let currentConsecutive = 0;
-            let startOffset = 0;
+        const maxRunByPattern = new Map<number, number>();
+        let currentPattern: number | null = null;
+        let currentConsecutive = 0;
+        let startOffset = 0;
 
-            for (let i = 0; i < uint32Array.length; i++) {
-                if (uint32Array[i] === pattern) {
-                    if (currentConsecutive === 0) startOffset = i * 4;
-                    currentConsecutive++;
-                } else {
-                    if (currentConsecutive > maxConsecutive) {
-                        maxConsecutive = currentConsecutive;
+        const finishRun = () => {
+            if (currentPattern === null || currentConsecutive === 0) return;
+            const prevMax = maxRunByPattern.get(currentPattern) ?? 0;
+            if (currentConsecutive > prevMax) {
+                maxRunByPattern.set(currentPattern, currentConsecutive);
+                // At least 256 bytes, capped like the other detectors (issue #109).
+                if (currentConsecutive >= 64 && indicators.length < MemoryPatternAnalyzer.MAX_INDICATORS) {
+                    indicators.push({
+                        type: 'UNINITIALIZED_MEMORY',
+                        offset: startOffset,
+                        details: `Found ${currentConsecutive * 4} bytes of pattern 0x${currentPattern.toString(16).toUpperCase()}`,
+                        confidence: Math.min(85, 40 + currentConsecutive / 10)
+                    });
+                }
+            }
+            currentPattern = null;
+            currentConsecutive = 0;
+        };
 
-                        // At least 256 bytes. This push fires once per new
-                        // record run length, so a dump of many zero runs grows
-                        // the array without a cap — bound it like the other
-                        // detectors (issue #109).
-                        if (maxConsecutive >= 64 && indicators.length < MemoryPatternAnalyzer.MAX_INDICATORS) {
-                            indicators.push({
-                                type: 'UNINITIALIZED_MEMORY',
-                                offset: startOffset,
-                                details: `Found ${maxConsecutive * 4} bytes of pattern 0x${pattern.toString(16).toUpperCase()}`,
-                                confidence: Math.min(85, 40 + maxConsecutive / 10)
-                            });
-                        }
-                    }
-                    currentConsecutive = 0;
+        for (let i = 0; i < uint32Array.length && indicators.length < MemoryPatternAnalyzer.MAX_INDICATORS; i++) {
+            const value = uint32Array[i];
+            if (value === currentPattern) {
+                currentConsecutive++;
+            } else {
+                finishRun();
+                if (uninitPatterns.has(value)) {
+                    currentPattern = value;
+                    currentConsecutive = 1;
+                    startOffset = i * 4;
                 }
             }
         }
-        
+        finishRun();
+
         return indicators;
     }
     
     /**
-     * Detect stack corruption patterns
+     * Detect stack corruption patterns.
+     * Following saved RBP virtual addresses requires virtual-to-file address
+     * translation (unavailable on an unmapped raw dump buffer); raw modulo
+     * offsets produce fabricated hits, so unmapped RBP chain walking is omitted.
      */
     private detectStackCorruption(): CorruptionIndicator[] {
-        const indicators: CorruptionIndicator[] = [];
-        
-        // Look for corrupted stack frames
-        // Valid stack frames should have RBP chains
-        for (let i = 0; i < this.buffer.byteLength - 32 && indicators.length < MemoryPatternAnalyzer.MAX_INDICATORS; i += 8) {
-            const rbp = this.view.getBigUint64(i, true);
-            const retAddr = this.view.getBigUint64(i + 8, true);
-            
-            // Check if this looks like a stack frame
-            if (rbp > 0x7FF000000000n && rbp < 0x7FFFFFFFFFFFn) {
-                // Check if return address is in code range
-                if (retAddr >= 0xFFFF800000000000n || (retAddr >= 0x140000000n && retAddr < 0x7FF000000000n)) {
-                    // Try to follow the chain
-                    const nextRbpOffset = Number(rbp % BigInt(this.buffer.byteLength));
-                    if (nextRbpOffset > 0 && nextRbpOffset < this.buffer.byteLength - 8) {
-                        const nextRbp = this.view.getBigUint64(nextRbpOffset, true);
-                        
-                        // If chain is broken (next RBP is invalid)
-                        if (nextRbp === 0n || nextRbp === 0xFFFFFFFFFFFFFFFFn) {
-                            indicators.push({
-                                type: 'STACK_CORRUPTION',
-                                offset: i,
-                                details: 'Broken stack frame chain detected',
-                                confidence: 65
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        
-        return indicators;
+        return [];
     }
     
     /**

@@ -367,3 +367,49 @@ test('a miss after a flush or eviction corrects the known-cached map (issue #212
   assert.equal(await getCachedAnalysis(hash), null);
   assert.equal(await isAnalysisCached(hash), false);
 });
+
+test('setCachedAnalysis preserves windbgDerived across merges (#466)', async () => {
+  const fake = createFakeClients();
+  initCache({ redisClient: fake.redisClient, analysisClient: fake.analysisClient });
+  await initCacheCompression({ dictionaryPath: '/nonexistent/dictionary', writesEnabled: false });
+
+  const hash = '3333444455556666';
+  assert.equal(await setCachedAnalysis(hash, { windbgOutput: '', analysisSignalText: '{}', windbgDerived: true }), true);
+  assert.equal(await setCachedAnalysis(hash, { aiReport: { summary: 's' }, aiModel: 'm1' }), true);
+  const stored = await getCachedAnalysis(hash);
+  assert.equal(stored.windbgDerived, true);
+  assert.equal(stored.aiReports.m1.summary, 's');
+});
+
+test('zstd dictionary registration recovers on a later write after transient startup failure (#471)', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'bsod-cache-recover-'));
+  const dictionaryPath = join(directory, 'cache.zdict');
+  await writeFile(dictionaryPath, trainedDictionaryFixture(), { mode: 0o600 });
+  t.after(() => rm(directory, { recursive: true, force: true }));
+
+  const fake = createFakeClients();
+  let failRegistry = true;
+  const flakyAnalysis = strictFake('analysis', {
+    ...fake.analysisClient,
+    async setNx(key, value) {
+      if (failRegistry) throw new Error('temporary network blip');
+      return fake.analysisClient.setNx(key, value);
+    }
+  });
+  initCache({ redisClient: fake.redisClient, analysisClient: flakyAnalysis });
+  assert.equal(
+    await initCacheCompression({ dictionaryPath, writesEnabled: true, flushProbeMs: 0, refreshIntervalMs: 0 }),
+    true
+  );
+  assert.equal(getCacheCompressionStatus().dictionaryLoaded, true);
+  assert.equal(getCacheCompressionStatus().writesEnabled, false);
+
+  // Redis recovers: a subsequent write retries dictionary registration and stores a zstd envelope.
+  failRegistry = false;
+  const hash = '777788889999aaaa';
+  const bigOutput = 'BUGCHECK_CODE: 133\nMODULE_NAME: drv\n'.repeat(2_000);
+  assert.equal(await setCachedAnalysis(hash, { windbgOutput: bigOutput }), true);
+  assert.equal(getCacheCompressionStatus().writesEnabled, true);
+  assert.equal(isZstdEnvelope(fake.values.get(`analysis:${hash}`)), true);
+  assert.equal((await getCachedAnalysis(hash)).windbgOutput, bigOutput);
+});

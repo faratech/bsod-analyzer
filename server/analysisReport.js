@@ -7,6 +7,7 @@ import {
   WINDBG_STRUCTURED_NOTE,
   wrapWithEvidence
 } from '../shared/promptTemplates.js';
+import { sanitizeWinDbgEvidence } from '../shared/promptRedaction.js';
 
 // Server-built WinDBG prompts name the dump with this constant. The real name
 // is client- or forum-supplied text, and a prompt whose report lands in the
@@ -22,9 +23,11 @@ function promptFileName(value) {
 }
 
 // Per-dump tail of the WinDBG prompt (after the shared, cache-stable
-// WINDBG_PREFIX): file info plus the structured signal or a raw excerpt.
+// WINDBG_PREFIX): file info plus the sanitized/redacted structured signal or
+// raw excerpt (#453).
 export function buildWinDbgEvidence({ fileName, dumpType, fileSize, analysisForPrompt, structured }) {
   const size = /^\d{1,15}$/.test(String(fileSize ?? '')) ? `${fileSize} bytes` : 'unknown';
+  const safeEvidence = sanitizeWinDbgEvidence(String(analysisForPrompt ?? ''));
   return `**File Information:**
 - Filename: ${promptFileName(fileName)}
 - Dump Type: ${DUMP_TYPES.has(dumpType) ? dumpType : 'unknown'}
@@ -33,7 +36,7 @@ export function buildWinDbgEvidence({ fileName, dumpType, fileSize, analysisForP
 ${WINDBG_OUTPUT_MARKER}
 ${structured ? WINDBG_STRUCTURED_NOTE : WINDBG_RAW_NOTE}
 \`\`\`${structured ? 'json' : ''}
-${analysisForPrompt}
+${safeEvidence}
 \`\`\``;
 }
 
@@ -41,15 +44,26 @@ ${analysisForPrompt}
 // (issues #145/#147). generateContent sends this instead of the browser's text
 // whenever it can load the evidence of a job the session owns, so nothing the
 // client wrote reaches the model, the shared per-file cache entry or a
-// job-linked corpus row.
-export function buildServerWinDbgPrompt({ analysisSignalText, dumpType, fileSize }) {
-  return wrapWithEvidence(WINDBG_PREFIX, buildWinDbgEvidence({
+// job-linked corpus row. When maxPromptChars is supplied (#452), the evidence
+// body is trimmed to fit while keeping the closing fence intact.
+export function buildServerWinDbgPrompt({ analysisSignalText, dumpType, fileSize, maxPromptChars }) {
+  let signal = String(analysisSignalText ?? '').trim();
+  const build = text => wrapWithEvidence(WINDBG_PREFIX, buildWinDbgEvidence({
     fileName: SERVER_PROMPT_FILE_NAME,
     dumpType,
     fileSize,
-    analysisForPrompt: String(analysisSignalText ?? '').trim(),
+    analysisForPrompt: text,
     structured: true
   }));
+  let prompt = build(signal);
+  if (Number.isFinite(maxPromptChars) && maxPromptChars > 0 && prompt.length > maxPromptChars) {
+    const overhead = prompt.length - sanitizeWinDbgEvidence(signal).length;
+    const budget = Math.max(0, maxPromptChars - overhead);
+    const trimmed = sanitizeWinDbgEvidence(signal).slice(0, budget);
+    prompt = build(trimmed);
+    if (prompt.length > maxPromptChars) prompt = prompt.slice(0, maxPromptChars);
+  }
+  return prompt;
 }
 
 // Dump type and size from a browser-built WinDBG prompt, accepted only in the
@@ -86,7 +100,9 @@ export function promptCarriesWinDbgSignal(promptText, analysisSignalText) {
     .join('|');
   const shape = new RegExp(`^\\n(?:${notes})\\n\`\`\`(?:json)?[ \\t]*\\n([\\s\\S]*)\\n\`\`\`[ \\t]*$`);
   const block = tail.match(shape);
-  return Boolean(block) && block[1].trim() === signal;
+  if (!block) return false;
+  const candidate = block[1].trim();
+  return candidate === signal || candidate === sanitizeWinDbgEvidence(signal).trim();
 }
 
 // Weaker companion for callers that only need the prompt to be *consistent
@@ -96,7 +112,11 @@ export function promptCarriesWinDbgSignal(promptText, analysisSignalText) {
 // sharing the per-file cache entry.
 export function promptIncludesWinDbgSignal(promptText, analysisSignalText) {
   const signal = typeof analysisSignalText === 'string' ? analysisSignalText.trim() : '';
-  return Boolean(signal) && String(promptText || '').includes(signal);
+  if (!signal) return false;
+  const text = String(promptText || '');
+  if (text.includes(signal)) return true;
+  const sanitized = sanitizeWinDbgEvidence(signal).trim();
+  return Boolean(sanitized) && text.includes(sanitized);
 }
 
 export function extractJsonText(text) {

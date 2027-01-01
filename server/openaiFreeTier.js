@@ -91,12 +91,19 @@ export function createOpenAIFreeBudget({
     return usage;
   }
 
-  // Record a Usage API read; null (unavailable) clears it.
-  function setOrgUsage(used, localAtRefresh = localUsed()) {
+  // Record a Usage API read; null (unavailable) clears it. When a refresh
+  // started on a previous UTC day and returned after midnight, discard the
+  // stale-day total rather than stamping yesterday's count onto today (#471).
+  function setOrgUsage(used, localAtRefresh = localUsed(), refreshDay = utcDayKey(now())) {
     const n = Number(used);
-    org = used === null || used === undefined || !Number.isFinite(n)
-      ? null
-      : { day: utcDayKey(now()), used: n, localAtRefresh: Number(localAtRefresh) || 0 };
+    if (used === null || used === undefined || !Number.isFinite(n)) {
+      org = null;
+      return;
+    }
+    const today = utcDayKey(now());
+    const day = typeof refreshDay === 'string' && refreshDay ? refreshDay : today;
+    if (day !== today) return;
+    org = { day, used: n, localAtRefresh: Number(localAtRefresh) || 0 };
   }
 
   function currentOrg() {

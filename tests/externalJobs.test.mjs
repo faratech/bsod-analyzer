@@ -149,15 +149,13 @@ test('one failed check of a job older than the deadline does not fail it (#440)'
   assert.equal((await poll(1, false)).status, 'failed');
 });
 
-test('only a failure caused by the dump asks for a valid dump (#440)', async () => {
+test('only a failure caused by the dump asks for a valid dump (#440, #451)', async () => {
   const codec = createExternalJobCodec({ secret: SECRET });
   const errorFor = async (upstream, job = JOB, age = 0) => {
     const { resolver } = harness({ upstream });
     return (await resolver.resolve(codec.parse(codec.issue(job, Date.now() - age)))).error;
   };
-  for (const error_category of ['cdb', 'upload']) {
-    assert.match(await errorFor(async () => ({ status: 'broken', error_category })), /valid Windows crash dump/, error_category);
-  }
+  assert.match(await errorFor(async () => ({ status: 'broken', error_category: 'cdb' })), /valid Windows crash dump/, 'cdb');
   const unreachable = async () => { throw new TypeError('fetch failed'); };
   let clock = Date.now();
   const down = harness({ upstream: unreachable, now: () => clock }).resolver;
@@ -165,6 +163,7 @@ test('only a failure caused by the dump asks for a valid dump (#440)', async () 
   await assert.rejects(down.resolve(downJob), /fetch failed/);
   clock += 16 * 60 * 1000;
   for (const [label, error] of [
+    ['upload', await errorFor(async () => ({ status: 'broken', error_category: 'upload' }))],
     ['worker', await errorFor(async () => ({ status: 'broken', error_category: 'worker' }))],
     ['no category', await errorFor(async () => ({ status: 'broken' }))],
     ['job gone', await errorFor(async () => { throw Object.assign(new Error('not found'), { upstreamStatus: 404 }); })],
@@ -402,11 +401,20 @@ test('a degraded report keeps the job processing and retries the AI step (issue 
   assert.deepEqual(state.degraded, []);
 });
 
-test('a degraded report completes at the deadline but is not memoized for the result TTL (issue #256)', async () => {
-  let clock = 1_000_000;
+test('a degraded report retries from degradedSince even on an older job, completes at the AI retry deadline, and is not memoized (issues #256, #461)', async () => {
+  let clock = 10_000_000;
   const { resolver, state } = degradedHarness({ now: () => clock });
-  const job = { uid: 'APIv2.y'.padEnd(30, 'y'), ...JOB, acceptedAt: clock - 15 * 60 * 1000 };
+  // Job waited 20 minutes in WinDBG before its first AI attempt (#461).
+  const job = { uid: 'APIv2.y'.padEnd(30, 'y'), ...JOB, acceptedAt: clock - 20 * 60 * 1000 };
 
+  // First degraded attempt starts degradedSince at `clock` instead of giving up
+  // immediately based on acceptedAt.
+  const first = await resolver.resolve(job);
+  assert.equal(first.status, 'processing');
+  assert.deepEqual(state.degraded, []);
+
+  // Once aiRetryDeadlineMs (15m) passes since degradedSince, it completes degraded.
+  clock += 15 * 60 * 1000;
   const result = await resolver.resolve(job);
   assert.equal(result.status, 'completed');
   assert.equal(result.report.aiAvailable, false);
@@ -416,7 +424,7 @@ test('a degraded report completes at the deadline but is not memoized for the re
   clock += 61_000;
   const again = await resolver.resolve(job);
   assert.equal(again.report.aiAvailable, true);
-  assert.equal(state.reports, 2);
+  assert.equal(state.reports, 3);
 });
 
 // Issue #305: the status poll creates the AI deadline when it arrives, so the
@@ -493,12 +501,17 @@ test('failures a fresh submission can fix call onFailed; the old uid still answe
   assert.deepEqual(stuck.failedCalls, [[JOB.upstreamJobId, 'deadline_exceeded']]);
 });
 
-test('a failure caused by the dump itself keeps the reuse entry (issue #329)', async () => {
+test('only a cdb dump failure keeps the reuse entry; upload failures forget it so retries resubmit (issues #329, #451)', async () => {
   const codec = createExternalJobCodec({ secret: SECRET });
-  for (const category of ['cdb', 'upload']) {
-    const { resolver, failedCalls } = failingHarness({ upstream: async () => ({ status: 'broken', error_category: category }) });
+  {
+    const { resolver, failedCalls } = failingHarness({ upstream: async () => ({ status: 'broken', error_category: 'cdb' }) });
     assert.equal((await resolver.resolve(codec.parse(codec.issue(JOB)))).status, 'failed');
-    assert.deepEqual(failedCalls, [], category);
+    assert.deepEqual(failedCalls, [], 'cdb');
+  }
+  {
+    const { resolver, failedCalls } = failingHarness({ upstream: async () => ({ status: 'broken', error_category: 'upload' }) });
+    assert.equal((await resolver.resolve(codec.parse(codec.issue(JOB)))).status, 'failed');
+    assert.deepEqual(failedCalls, [[JOB.upstreamJobId, 'upstream_failed']], 'upload');
   }
 });
 
@@ -658,4 +671,68 @@ test('regenerating a degraded report after the deadline records nothing again (i
   clock += 61_000;
   await resolver.resolve(job);
   assert.deepEqual(calls, { stats: 1, corpus: 1 });
+});
+
+test('getUpstreamStatus polls status-only and calls getUpstreamJob only once completed (#471)', async () => {
+  const codec = createExternalJobCodec({ secret: SECRET });
+  const job = codec.parse(codec.issue(JOB));
+  const calls = { status: 0, full: 0 };
+  let done = false;
+  const resolver = createExternalJobResolver({
+    getUpstreamStatus: async () => { calls.status += 1; return { status: done ? 'done' : 'running' }; },
+    getUpstreamJob: async () => { calls.full += 1; return { status: 'done', result: 'kd> !analyze -v' }; },
+    mapUpstreamStatus: MAP,
+    extractAnalysis: upstream => ({ analysisText: upstream.result, analysisSignalText: '', structured: {} }),
+    loadCachedAnalysis: async () => null,
+    cacheAnalysis: async () => true,
+    generateReport: async () => ({ summary: 'ok' }),
+    logger: { warn() {} }
+  });
+  assert.equal((await resolver.resolve(job)).status, 'processing');
+  assert.deepEqual(calls, { status: 1, full: 0 });
+  done = true;
+  assert.equal((await resolver.resolve(job)).status, 'completed');
+  assert.deepEqual(calls, { status: 2, full: 1 });
+});
+
+test('shared KV adapter coordinates submission reuse and resolver state across instances (#454)', async () => {
+  const backing = new Map();
+  const sharedKv = {
+    async get(k) { return backing.has(k) ? JSON.parse(backing.get(k)) : null; },
+    async set(k, v) { backing.set(k, JSON.stringify(v)); return true; },
+    async del(k) { backing.delete(k); return true; }
+  };
+
+  // Submission reuse across two separate instances.
+  const codec = createExternalJobCodec({ secret: SECRET });
+  const now = 1_000_000;
+  const recentA = new Map();
+  const recentB = new Map();
+  const reuseA = createExternalSubmissionReuse({ recent: recentA, codec, now: () => now, shared: sharedKv });
+  const reuseB = createExternalSubmissionReuse({ recent: recentB, codec, now: () => now, shared: sharedKv });
+  const issuedUid = codec.issue({ ...JOB, fileHash: 'hash-1', upstreamJobId: 'job-shared' }, now);
+  await sharedKv.set('hash-1', { uid: issuedUid, expiresAt: now + 60_000 });
+  const foundUid = await reuseB.lookupAsync('hash-1', { fileName: 'other.dmp', fileSize: 123, dumpType: 'minidump' });
+  assert.equal(codec.parse(foundUid, now)?.upstreamJobId, 'job-shared');
+  reuseB.forget({ fileHash: 'hash-1', upstreamJobId: 'job-shared' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await reuseA.lookupAsync('hash-1', { fileName: 'other.dmp', fileSize: 123, dumpType: 'minidump' }), null);
+
+  // Resolver recorded-guard across two instances avoids duplicate stats/corpus rows.
+  let statsCount = 0;
+  const makeResolver = () => createExternalJobResolver({
+    getUpstreamJob: async () => ({ status: 'done', result: 'kd> !analyze -v' }),
+    mapUpstreamStatus: MAP,
+    extractAnalysis: upstream => ({ analysisText: upstream.result, analysisSignalText: '', structured: {} }),
+    loadCachedAnalysis: async () => null,
+    cacheAnalysis: async () => true,
+    generateReport: async () => ({ summary: 'ok' }),
+    recordStats: () => { statsCount += 1; },
+    sharedState: sharedKv,
+    logger: { warn() {} }
+  });
+  const job = codec.parse(codec.issue({ ...JOB, upstreamJobId: 'job-cross-instance' }));
+  assert.equal((await makeResolver().resolve(job)).status, 'completed');
+  assert.equal((await makeResolver().resolve(job)).status, 'completed');
+  assert.equal(statsCount, 1, 'second instance sees shared recorded marker');
 });

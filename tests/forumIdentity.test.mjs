@@ -39,3 +39,23 @@ test('premium requires isPremium === true from the validator', async () => {
     stub.restore();
   }
 });
+
+test('cache key distinguishes xf_session and xf_user combinations (#456)', async () => {
+  let n = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    n += 1;
+    return { ok: true, json: async () => ({ userId: 100 + n, username: `u${n}`, isPremium: n === 2 }) };
+  };
+  try {
+    const a = await resolveForumIdentityFromCookies({ xf_session: 'sameSess', xf_user: '101,tokA' }, '203.0.113.55');
+    const b = await resolveForumIdentityFromCookies({ xf_session: 'sameSess', xf_user: '102,tokB' }, '203.0.113.55');
+    const aCached = await resolveForumIdentityFromCookies({ xf_session: 'sameSess', xf_user: '101,tokA' }, '203.0.113.55');
+    assert.equal(n, 2, 'different xf_user with same xf_session must not share cache entry');
+    assert.equal(a.userId, 101);
+    assert.equal(b.userId, 102);
+    assert.equal(aCached.userId, 101);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

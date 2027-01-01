@@ -227,11 +227,15 @@ const CloudflareTurnstile = memo(forwardRef<CloudflareTurnstileHandle, Cloudflar
       if (widgetIdRef.current && window.turnstile) {
         try {
           window.turnstile.remove(widgetIdRef.current);
-          widgetIdRef.current = null;
-          isRenderedRef.current = false;
         } catch (error) {
           console.error('Error removing Turnstile widget:', error);
+        } finally {
+          widgetIdRef.current = null;
+          isRenderedRef.current = false;
         }
+      } else {
+        widgetIdRef.current = null;
+        isRenderedRef.current = false;
       }
     };
   }, [siteKey, action, loadTimeoutMs, handleSuccess, handleError, handleExpire]); // Only essential dependencies
@@ -246,12 +250,7 @@ const CloudflareTurnstile = memo(forwardRef<CloudflareTurnstileHandle, Cloudflar
       )}
     </div>
   );
-}), (prevProps, nextProps) => {
-  // Custom comparison - only re-render if siteKey or action changes
-  return prevProps.siteKey === nextProps.siteKey &&
-         prevProps.action === nextProps.action &&
-         prevProps.loadTimeoutMs === nextProps.loadTimeoutMs;
-});
+}));
 
 CloudflareTurnstile.displayName = 'CloudflareTurnstile';
 

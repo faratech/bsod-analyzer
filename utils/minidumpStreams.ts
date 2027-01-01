@@ -94,10 +94,11 @@ export interface MinidumpThread {
     framePointer: bigint;
 }
 
-// Both values come from the dump. Without a cap, a crafted file can point tens of
-// thousands of modules at one multi-megabyte name and freeze the page. Real
-// processes load a few hundred modules, with paths far below 2,048 characters.
+// Values come from the dump. Without caps, a crafted file can point tens of
+// thousands of modules/threads/ranges at oversized entries and freeze the page.
 const MAX_MODULES = 4096;
+const MAX_THREADS = 4096;
+const MAX_MEMORY_RANGES = 65536;
 const MAX_MODULE_PATH_BYTES = 4096;
 
 export interface MinidumpException {
@@ -239,10 +240,13 @@ export class MinidumpParser {
         if (!stream) return [];
         
         const threads: MinidumpThread[] = [];
-        const numberOfThreads = this.entriesInStream(stream, this.view.getUint32(stream.rva, true), 4, 48);
+        const numberOfThreads = Math.min(
+            this.entriesInStream(stream, this.view.getUint32(stream.rva, true), 4, 48),
+            MAX_THREADS
+        );
         let offset = stream.rva + 4;
         
-        for (let i = 0; i < numberOfThreads; i++) {
+        for (let i = 0; i < numberOfThreads && offset + 48 <= this.buffer.byteLength; i++) {
             const thread: MinidumpThread = {
                 threadId: this.view.getUint32(offset, true),
                 suspendCount: this.view.getUint32(offset + 4, true),
@@ -360,24 +364,33 @@ export class MinidumpParser {
         const memListStream = this.getStream(MinidumpStreamType.MemoryListStream, 4);
         const mem64ListStream = this.getStream(MinidumpStreamType.Memory64ListStream, 16);
         
+        const bufferLength = BigInt(this.buffer.byteLength);
+        const maxStackBytes = 0x10000n; // Limit to 64KB
+
         // Try Memory64ListStream first (more common in modern dumps)
         if (mem64ListStream) {
-            const numberOfMemoryRanges = this.entriesInStream(mem64ListStream, Number(this.view.getBigUint64(mem64ListStream.rva, true)), 16, 16);
+            const numberOfMemoryRanges = Math.min(
+                this.entriesInStream(mem64ListStream, Number(this.view.getBigUint64(mem64ListStream.rva, true)), 16, 16),
+                MAX_MEMORY_RANGES
+            );
             let baseRva = this.view.getBigUint64(mem64ListStream.rva + 8, true);
             let descriptorOffset = mem64ListStream.rva + 16;
             
-            for (let i = 0; i < numberOfMemoryRanges; i++) {
+            for (let i = 0; i < numberOfMemoryRanges && descriptorOffset + 16 <= this.buffer.byteLength; i++) {
                 const startAddress = this.view.getBigUint64(descriptorOffset, true);
                 const dataSize = this.view.getBigUint64(descriptorOffset + 8, true);
                 
                 // Check if this memory range contains the thread's stack
-                if (startAddress <= thread.stackPointer && thread.stackPointer < startAddress + dataSize) {
-                    // Found the stack memory
-                    const stackOffset = Number(thread.stackPointer - startAddress);
-                    const stackSize = Math.min(Number(dataSize - BigInt(stackOffset)), 0x10000); // Limit to 64KB
+                if (dataSize > 0n && startAddress <= thread.stackPointer && thread.stackPointer < startAddress + dataSize) {
+                    // Found the stack memory: perform offset and slice bounds strictly in BigInt
+                    const stackOffset = thread.stackPointer - startAddress;
+                    const remaining = dataSize - stackOffset;
+                    const stackSize = remaining < maxStackBytes ? remaining : maxStackBytes;
+                    const sliceStart = baseRva + stackOffset;
+                    const sliceEnd = sliceStart + stackSize;
                     
-                    if (Number(baseRva) + stackOffset + stackSize <= this.buffer.byteLength) {
-                        return this.buffer.slice(Number(baseRva) + stackOffset, Number(baseRva) + stackOffset + stackSize);
+                    if (stackOffset >= 0n && stackSize > 0n && sliceStart >= 0n && sliceEnd <= bufferLength) {
+                        return this.buffer.slice(Number(sliceStart), Number(sliceEnd));
                     }
                 }
                 
@@ -388,22 +401,28 @@ export class MinidumpParser {
         
         // Try MemoryListStream as fallback
         if (memListStream) {
-            const numberOfMemoryRanges = this.entriesInStream(memListStream, this.view.getUint32(memListStream.rva, true), 4, 16);
+            const numberOfMemoryRanges = Math.min(
+                this.entriesInStream(memListStream, this.view.getUint32(memListStream.rva, true), 4, 16),
+                MAX_MEMORY_RANGES
+            );
             let offset = memListStream.rva + 4;
             
-            for (let i = 0; i < numberOfMemoryRanges; i++) {
+            for (let i = 0; i < numberOfMemoryRanges && offset + 16 <= this.buffer.byteLength; i++) {
                 const startAddress = this.view.getBigUint64(offset, true);
-                const memorySize = this.view.getUint32(offset + 8, true);
-                const rva = this.view.getUint32(offset + 12, true);
+                const memorySize = BigInt(this.view.getUint32(offset + 8, true));
+                const rva = BigInt(this.view.getUint32(offset + 12, true));
                 
                 // Check if this memory range contains the thread's stack
-                if (startAddress <= thread.stackPointer && thread.stackPointer < startAddress + BigInt(memorySize)) {
+                if (memorySize > 0n && startAddress <= thread.stackPointer && thread.stackPointer < startAddress + memorySize) {
                     // Found the stack memory
-                    const stackOffset = Number(thread.stackPointer - startAddress);
-                    const stackSize = Math.min(memorySize - stackOffset, 0x10000); // Limit to 64KB
+                    const stackOffset = thread.stackPointer - startAddress;
+                    const remaining = memorySize - stackOffset;
+                    const stackSize = remaining < maxStackBytes ? remaining : maxStackBytes;
+                    const sliceStart = rva + stackOffset;
+                    const sliceEnd = sliceStart + stackSize;
                     
-                    if (rva + stackOffset + stackSize <= this.buffer.byteLength) {
-                        return this.buffer.slice(rva + stackOffset, rva + stackOffset + stackSize);
+                    if (stackOffset >= 0n && stackSize > 0n && sliceStart >= 0n && sliceEnd <= bufferLength) {
+                        return this.buffer.slice(Number(sliceStart), Number(sliceEnd));
                     }
                 }
                 

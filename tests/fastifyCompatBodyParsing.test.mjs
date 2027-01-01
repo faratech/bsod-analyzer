@@ -134,3 +134,22 @@ test('only routes given a route-level body limit accept large bodies; multipart 
   assert.equal(other.statusCode, 200);
   assert.equal(JSON.parse(other.body).limit, 1024);
 });
+
+test('jsonParser rejects oversized Content-Length upfront with 413 without buffering (#470)', async (t) => {
+  const app = createFastifyCompatApp({ bodyLimit: 1024 * 1024 });
+  t.after(() => app.fastify.close());
+  app.post('/api/tiny', jsonParser({ limit: '64b' }), (req, res) => res.json({ ok: true, body: req.body }));
+  app.use((err, _req, res, _next) => {
+    res.status(err.status || 500).json({ code: err.type || err.code || 'ERR' });
+  });
+  await app.fastify.ready();
+
+  const res = await app.fastify.inject({
+    method: 'POST',
+    url: '/api/tiny',
+    headers: { 'content-type': 'application/json', 'content-length': '99999' },
+    payload: JSON.stringify({ x: 'a'.repeat(128) })
+  });
+  assert.equal(res.statusCode, 413);
+  assert.equal(JSON.parse(res.body).code, 'entity.too.large');
+});

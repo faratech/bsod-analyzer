@@ -100,15 +100,17 @@ test('ETags are strong, per document, and change when the bytes change', () => {
   assert.equal(redeployed.resolve('/stats').etag, docs.resolve('/stats').etag);
 });
 
-test('If-None-Match: exact strong match in a comma-separated list answers 304', () => {
+test('If-None-Match: RFC 9110 weak match, comma lists, and * answer 304 (#467)', () => {
   const docs = documents();
   const etag = docs.resolve('/about').etag;
   assert.deepEqual(docs.resolve('/about', etag), { status: 304, etag });
   assert.equal(docs.resolve('/about', `"stale", ${etag}`).status, 304);
   assert.equal(docs.resolve('/about', `${etag},"other"`).status, 304);
   assert.equal(docs.resolve('/about', `  ${etag}  `).status, 304);
+  assert.equal(docs.resolve('/about', `W/${etag}`).status, 304);
+  assert.equal(docs.resolve('/about', '*').status, 304);
 
-  for (const header of [undefined, '', '"stale"', `W/${etag}`, etag.slice(0, -2) + '"', `"x"${etag}`, '*']) {
+  for (const header of [undefined, '', '"stale"', etag.slice(0, -2) + '"', `"x"${etag}`]) {
     const result = docs.resolve('/about', header);
     assert.equal(result.status, 200, `If-None-Match ${header} must not match`);
     assert.equal(result.html, inject(ROUTES['/about']));
@@ -151,11 +153,13 @@ test('a missing build serves the placeholder without validators and never throws
 
 // server.js wiring: the catch-all serves exactly what resolve() chose, and the
 // documents are built with injectSsoFlags as the transform.
-test('server.js catch-all delegates selection and validators to htmlDocuments', () => {
+test('server.js catch-all delegates selection, pre-compression, and validators to htmlDocuments', () => {
   const resolveCalls = find(serverAst, node => node.type === 'CallExpression'
     && text(node.callee) === 'htmlDocuments.resolve').map(({ node }) => node);
   assert.equal(resolveCalls.length, 1);
-  assert.deepEqual(resolveCalls[0].arguments.map(text), ['pathname', "req.headers['if-none-match']"]);
+  assert.equal(resolveCalls[0].arguments.length, 3);
+  assert.deepEqual(resolveCalls[0].arguments.slice(0, 2).map(text), ['pathname', "req.headers['if-none-match']"]);
+  assert.match(text(resolveCalls[0].arguments[2]), /acceptEncoding.*forceEncoding/s);
 
   const builds = find(serverAst, node => node.type === 'CallExpression' && node.callee.name === 'createHtmlDocuments')
     .map(({ node }) => node.arguments[0]);
@@ -168,7 +172,8 @@ test('server.js catch-all delegates selection and validators to htmlDocuments', 
   const handler = find(serverAst, node => node.type === 'BlockStatement'
     && node.body.some(stmt => stmt.declarations?.[0]?.init && text(stmt.declarations[0].init).startsWith('htmlDocuments.resolve')))[0].node;
   const body = text(handler);
-  assert.match(body, /if \(document\.status === 304\) return res\.status\(304\)\.end\(\);/);
+  assert.match(body, /if \(document\.status === 304\) \{[\s\S]*return res\.status\(304\)\.end\(\);/);
+  assert.match(body, /if \(document\.encoding && document\.body\) \{[\s\S]*return res\.end\(document\.body\);/);
   assert.match(body, /res\.send\(document\.html\);/);
   assert.match(body, /if \(document\.etag\) res\.setHeader\('ETag', document\.etag\);/);
 });
@@ -195,7 +200,7 @@ function fakeRes() {
     return res;
   };
   res.status = code => { res.statusCode = code; return res; };
-  res.end = () => { res.ended = true; return res; };
+  res.end = body => { if (body !== undefined) res.body = body; res.ended = true; return res; };
   res.send = body => { res.body = body; res.ended = true; return res; };
   return res;
 }
@@ -224,6 +229,27 @@ test('server.js catch-all sends the ETag on 304s and 200s, and none without a bu
   assert.equal(missing.statusCode, 200);
   assert.deepEqual(missing.headers, {});
   assert.ok(missing.ended);
+
+  // Pre-compressed document carries weak ETag, Content-Encoding, Content-Length, Vary (#448, #467).
+  const bigHtml = `<html><body>${'BSOD analysis prerendered markup '.repeat(80)}</body></html>`;
+  const compressedDocs = createHtmlDocuments({ indexHtml: bigHtml });
+  const brRes = fakeRes();
+  const resolvedBr = compressedDocs.resolve('/', undefined, { acceptEncoding: 'br, gzip' });
+  assert.equal(resolvedBr.encoding, 'br');
+  assert.ok(resolvedBr.etag.startsWith('W/"'));
+  respond(resolvedBr, brRes);
+  assert.equal(brRes.statusCode, 200);
+  assert.equal(brRes.headers['Content-Encoding'], 'br');
+  assert.equal(brRes.headers.Vary, 'Accept-Encoding');
+  assert.equal(brRes.headers.ETag, resolvedBr.etag);
+  assert.ok(Buffer.isBuffer(brRes.body));
+
+  // Weak ETag revalidates cleanly to 304.
+  const br304 = fakeRes();
+  respond(compressedDocs.resolve('/', resolvedBr.etag, { acceptEncoding: 'br, gzip' }), br304);
+  assert.equal(br304.statusCode, 304);
+  assert.equal(br304.headers.ETag, resolvedBr.etag);
+  assert.equal(br304.headers.Vary, 'Accept-Encoding');
 });
 
 // Issue #349: the raw build documents were served as static files, skipping

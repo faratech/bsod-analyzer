@@ -20,7 +20,8 @@ import { useFileProcessor } from '../hooks/useFileProcessor';
 import { useAnalysis } from '../hooks/useAnalysis';
 import { VerticalAd, InFeedAd } from '../components/AdSense';
 import { DisplayAdSafe, SafeAd } from '../components/AdSenseWithSizeCheck';
-import { countBatchFiles } from '../utils/fileValidation';
+import { countBatchFiles, TOO_MANY_FILES_MESSAGE } from '../utils/fileValidation';
+import { SECURITY_CONFIG } from '../config/security';
 import { getReportFacts } from '../utils/reportFacts';
 import { initializeSession, onSessionInvalid, startSessionRefresh, stopSessionRefresh } from '../utils/sessionManager';
 
@@ -28,7 +29,7 @@ const Analyzer: React.FC = () => {
     const { trackFileUpload, trackAnalysisStart, trackAnalysisComplete } = useAnalytics();
     const [dumpFiles, setDumpFiles] = useState<DumpFile[]>([]);
     const [fileProgress, setFileProgress] = useState<Record<string, number>>({});
-    const { processFiles, addFilesToState, error: fileError } = useFileProcessor();
+    const { processFiles, addFilesToState, error: fileError, setError: setFileError } = useFileProcessor();
     const { isAnalyzing, progress, error: analysisError, analyzeFiles, retryFile } = useAnalysis();
 
     const error = fileError || analysisError;
@@ -71,41 +72,59 @@ const Analyzer: React.FC = () => {
     // Files waiting for or under analysis: the 10-file cap is per batch, so
     // finished results stay on the page without blocking new files (#370).
     const batchFileCount = countBatchFiles(dumpFiles);
+    const batchCountRef = useRef(0);
+    useEffect(() => {
+        batchCountRef.current = batchFileCount;
+    }, [batchFileCount]);
+
+    // Prune fileProgress entries for removed/cleared files without calling
+    // setFileProgress inside setDumpFiles updaters.
+    useEffect(() => {
+        const activeIds = new Set(dumpFiles.map(df => df.id));
+        setFileProgress(prev => {
+            const keys = Object.keys(prev);
+            if (keys.every(id => activeIds.has(id))) return prev;
+            return Object.fromEntries(Object.entries(prev).filter(([id]) => activeIds.has(id)));
+        });
+    }, [dumpFiles]);
 
     const handleFilesAdded = useCallback(async (acceptedFiles: File[]) => {
-        const newDumpFiles = await processFiles(acceptedFiles, batchFileCount, trackFileUpload);
-        if (newDumpFiles.length > 0) {
-            setFileProgress(prev => {
-                const next = { ...prev };
-                for (const dumpFile of newDumpFiles) {
-                    next[dumpFile.id] = 100;
-                }
-                return next;
-            });
+        const newDumpFiles = await processFiles(acceptedFiles, batchCountRef.current, trackFileUpload);
+        if (newDumpFiles.length === 0) return;
+
+        const room = Math.max(0, SECURITY_CONFIG.file.maxFileCount - batchCountRef.current);
+        const newBatchCount = countBatchFiles(newDumpFiles);
+        batchCountRef.current += Math.min(newBatchCount, room);
+        if (newBatchCount > room) {
+            setFileError?.(TOO_MANY_FILES_MESSAGE);
         }
-        setDumpFiles(prevFiles => addFilesToState(newDumpFiles, prevFiles));
-    }, [processFiles, addFilesToState, trackFileUpload, batchFileCount]);
+
+        setFileProgress(prev => {
+            const next = { ...prev };
+            for (const dumpFile of newDumpFiles) {
+                next[dumpFile.id] = 100;
+            }
+            return next;
+        });
+        setDumpFiles(prevFiles => addFilesToState(newDumpFiles, prevFiles, { suppressError: true }));
+    }, [processFiles, addFilesToState, trackFileUpload, setFileError]);
     
     const handleRemoveFile = useCallback((fileId: string) => {
-        setDumpFiles(prevFiles => {
-            setFileProgress(prev => {
-                const next = { ...prev };
-                delete next[fileId];
-                return next;
-            });
-            return prevFiles.filter(file => file.id !== fileId);
+        setDumpFiles(prevFiles => prevFiles.filter(file => file.id !== fileId));
+        setFileProgress(prev => {
+            if (!(fileId in prev)) return prev;
+            const next = { ...prev };
+            delete next[fileId];
+            return next;
         });
     }, []);
 
     // Drops every analyzed or failed result. Each DumpFile carries its report
     // and any WinDBG result kept for a retry (#331), so dropping it frees them.
     const handleClearFinished = useCallback(() => {
-        setDumpFiles(prevFiles => {
-            const kept = prevFiles.filter(df => df.status === FileStatus.PENDING || df.status === FileStatus.ANALYZING);
-            const keptIds = new Set(kept.map(df => df.id));
-            setFileProgress(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => keptIds.has(id))));
-            return kept;
-        });
+        setDumpFiles(prevFiles =>
+            prevFiles.filter(df => df.status === FileStatus.PENDING || df.status === FileStatus.ANALYZING)
+        );
     }, []);
 
     const handleAnalyze = async () => {
@@ -166,20 +185,24 @@ const Analyzer: React.FC = () => {
     const [aiOpen, setAiOpen] = useState(false);
     const wandRef = useRef<HTMLButtonElement>(null);
     const [wasAnalyzing, setWasAnalyzing] = useState(false);
-    const analyzedBefore = useRef(0);
+    const [analyzedBefore, setAnalyzedBefore] = useState(0);
     // Every file of the run, including those already finished: files leave
     // ANALYZING one by one, and a retry can join a run in progress.
-    const runIds = useRef<string[]>([]);
+    const [runIds, setRunIds] = useState<string[]>([]);
+    const [lastStartTime, setLastStartTime] = useState(0);
+
     if (isAnalyzing !== wasAnalyzing) {
         setWasAnalyzing(isAnalyzing);
         if (isAnalyzing) {
-            analyzedBefore.current = analyzedCount;
-            runIds.current = [];
+            setAnalyzedBefore(analyzedCount);
+            setRunIds(dumpFiles.filter(df => df.status === FileStatus.ANALYZING).map(df => df.id));
             setSummaryOpen(false);
             setAiOpen(false);
+            setFinishing(false);
+        } else {
+            // Only the run's own error: a rejected upload from before must not hide its summary.
+            setFinishing(!analysisError && analyzedCount > analyzedBefore);
         }
-        // Only the run's own error: a rejected upload from before must not hide its summary.
-        setFinishing(!isAnalyzing && !analysisError && analyzedCount > analyzedBefore.current);
     }
     useEffect(() => {
         if (!finishing) return;
@@ -194,13 +217,26 @@ const Analyzer: React.FC = () => {
         return () => { cancelled = true; };
     }, [summaryOpen]);
 
+    useEffect(() => {
+        if (progress) {
+            setLastStartTime(progress.startTime);
+        }
+    }, [progress]);
+
+    useEffect(() => {
+        const analyzingIds = dumpFiles
+            .filter(df => df.status === FileStatus.ANALYZING)
+            .map(df => df.id);
+        if (analyzingIds.length === 0) return;
+        setRunIds(prev => {
+            const missing = analyzingIds.filter(id => !prev.includes(id));
+            return missing.length > 0 ? [...prev, ...missing] : prev;
+        });
+    }, [dumpFiles]);
+
     const live = Boolean((isAnalyzing && progress) || finishing);
-    const startTime = useRef(0);
-    if (progress) startTime.current = progress.startTime;
-    for (const df of dumpFiles) {
-        if (df.status === FileStatus.ANALYZING && !runIds.current.includes(df.id)) runIds.current.push(df.id);
-    }
-    const fresh = dumpFiles.filter(df => runIds.current.includes(df.id) && df.status === FileStatus.ANALYZED);
+    const effectiveStartTime = progress?.startTime ?? lastStartTime;
+    const fresh = dumpFiles.filter(df => runIds.includes(df.id) && df.status === FileStatus.ANALYZED);
     // Removing or clearing the run's reports takes its summary with them and brings
     // the page heading back in the same render, so it can take focus (#379).
     const showSummary = summaryOpen && fresh.length > 0;
@@ -349,7 +385,7 @@ const Analyzer: React.FC = () => {
                     <AnalysisProgress
                         stage={progress?.stage ?? 'complete'}
                         message={progress?.message}
-                        startTime={startTime.current}
+                        startTime={effectiveStartTime}
                         percentage={progress?.percentage}
                         reaction={reactionFor(fresh[0])}
                     />

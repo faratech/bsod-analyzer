@@ -49,6 +49,11 @@ test('shared policy rejects unsafe paths and keeps safe nested dump paths', () =
   assert.equal(validatePathEntry('/absolute/crash.dmp'), false);
   assert.equal(validatePathEntry('a/b/c/d/e/crash.dmp'), false);
   assert.equal(validatePathEntry('a/./crash.dmp'), false);
+  assert.equal(validatePathEntry('folder/crash\n.dmp'), false);
+  assert.equal(validatePathEntry('folder/crash\r.dmp'), false);
+  assert.equal(validatePathEntry('folder/crash\0.dmp'), false);
+  assert.equal(validatePathEntry('folder/crash\x1f.dmp'), false);
+  assert.equal(validatePathEntry('folder/crash\x7f.dmp'), false);
 });
 
 test('shared policy detects archive magic and accepts supported extension mismatch', () => {

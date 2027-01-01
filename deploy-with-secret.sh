@@ -148,7 +148,7 @@ gcloud run deploy ${SERVICE_NAME} \
   --service-account ${RUNTIME_SERVICE_ACCOUNT} \
   --port 8080 \
   --use-http2 \
-  --concurrency 2 \
+  --concurrency 20 \
   --max-instances ${MAX_INSTANCES} \
   --session-affinity \
   --min-instances 1 \
