@@ -124,6 +124,25 @@ test('prerender fails the build when a listed route throws or renders without it
   }
 });
 
+test('prerendered pages carry their title, description and canonical once, in the head', t => {
+  const index = INDEX.replace('<head>', '<head><title>Template</title><meta name="theme-color" content="#0a0a0a" />');
+  const entry = ssrEntry().replace("return '<title>t</title>",
+    "return '<link rel=\"preload\" as=\"image\" href=\"/logo.webp\"/><title>t</title><meta name=\"theme-color\" content=\"#0a0a0a\"/>");
+  const dir = project(t, { 'dist/index.html': index, ...ASSETS, 'dist-ssr/entry-server.js': entry });
+  const { status, output } = dir.run('prerender.mjs');
+  assert.equal(status, 0, output);
+  for (const { file } of ROUTES) {
+    const html = dir.read(`dist/prerendered/${file}`);
+    const [head, body] = html.split('</head>');
+    for (const tag of [/<title\b/g, /<meta [^>]*name="description"/g, /<link [^>]*rel="canonical"/g, /<meta [^>]*name="theme-color"/g]) {
+      assert.equal((head.match(tag) || []).length, 1, `${file}: ${tag} once in the head`);
+      assert.doesNotMatch(body, tag, `${file}: no ${tag} in the body`);
+    }
+    assert.match(head, /<title data-prerendered>t<\/title>/, `${file}: marked for utils/prerenderedHead.ts`);
+    assert.match(body, /<div id="root"><link rel="preload" as="image"/, `${file}: the rest of the markup is untouched`);
+  }
+});
+
 test('verify-hydration fails when a listed route was not prerendered (issue #184)', t => {
   const main = `<main>Decode Your Windows Crash Screen ${ROUTES.map(route => route.marker).join(' ')}</main>`;
   const dir = project(t, {

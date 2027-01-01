@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
+import { dropPrerenderedHead } from '../utils/prerenderedHead';
 
 interface SEOProps {
     title?: string;
@@ -29,6 +30,8 @@ const SEO: React.FC<SEOProps> = ({
     const location = useLocation();
     const fullTitle = title.includes('BSOD AI Analyzer') ? title : `${title} | BSOD AI Analyzer`;
     const resolvedCanonical = canonicalUrl || `${SITE_URL}${location.pathname}`;
+
+    useEffect(() => dropPrerenderedHead(document), []);
 
     // React 19 automatically hoists these meta tags to the <head>
     return (

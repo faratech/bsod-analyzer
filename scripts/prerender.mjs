@@ -43,22 +43,43 @@ if (typeof renderAsync !== 'function') fail('entry-server did not export a rende
 const indexHtml = fs.readFileSync(indexPath, 'utf-8');
 if (!indexHtml.includes(ROOT_MARKER)) fail(`root marker "${ROOT_MARKER}" not found in dist/index.html.`);
 
-// React emits route metadata at the start of its rendered app markup. Copy that
-// same metadata into the actual document head so crawlers see it without JS.
-// Keep the app markup intact: removing React-owned nodes breaks hydration.
-function headForRoute(appHtml, route) {
-  if (route === '/') return HOME_HEAD;
+// React emits route metadata (title, meta, canonical) as one run of tags near the
+// start of its rendered app markup. Move that run into the document head, so the
+// page carries each tag once; leaving a copy behind made Bing report more than
+// one canonical and description. React does not expect these tags at that place
+// when it hydrates, but it does add its own set to the head once the page mounts,
+// so mark ours for utils/prerenderedHead.ts to drop then.
+const METADATA_RUN = /(?:<title>[^<]*<\/title>|<meta\b[^>]*\/>|<link rel="canonical"[^>]*\/>)+/y;
+const templateMetaNames = new Set([...indexHtml.matchAll(/<meta name="([^"]+)"/g)].map(match => match[1]));
+
+const markPrerendered = head => head.replace(/<(title|meta|link)\b/g, '<$1 data-prerendered');
+
+function splitMetadata(appHtml, route) {
+  // The homepage renders its metadata on the client only, so there is none to move.
+  if (route === '/') return { head: markPrerendered(HOME_HEAD), body: appHtml };
   const start = appHtml.indexOf('<title>');
-  const canonical = start < 0 ? null : /<link rel="canonical"[^>]*\/>/.exec(appHtml.slice(start));
-  if (!canonical) fail(`${route} has no prerendered title and canonical link.`);
-  const head = appHtml.slice(start, start + canonical.index + canonical[0].length);
-  if (!/<meta name="description" content="[^"]+"\/>/.test(head)) {
+  METADATA_RUN.lastIndex = Math.max(start, 0);
+  const run = start < 0 ? null : METADATA_RUN.exec(appHtml)?.[0];
+  if (!run?.includes('<link rel="canonical"')) fail(`${route} has no prerendered title and canonical link.`);
+  if (!/<meta name="description" content="[^"]+"\/>/.test(run)) {
     fail(`${route} has no prerendered meta description.`);
   }
-  if (!head.includes(`href="${SITE_URL}${route}"`)) {
+  if (!run.includes(`href="${SITE_URL}${route}"`)) {
     fail(`${route} has an unexpected canonical URL.`);
   }
-  return head;
+  // index.html already carries some of them (theme-color).
+  const head = run.replace(/<meta name="([^"]+)"[^>]*\/>/g, (tag, name) => (templateMetaNames.has(name) ? '' : tag));
+  return { head: markPrerendered(head), body: appHtml.slice(0, start) + appHtml.slice(start + run.length) };
+}
+
+// Every page must name its title, description and canonical address exactly once.
+function checkSingleMetadata(html, route) {
+  for (const [label, pattern] of [
+    ['title', /<title\b/g], ['description', /<meta [^>]*name="description"/g], ['canonical link', /<link [^>]*rel="canonical"/g],
+  ]) {
+    const count = (html.match(pattern) || []).length;
+    if (count !== 1) fail(`${route} has ${count} ${label} tags, expected 1.`);
+  }
 }
 
 const assetsDir = path.join(distDir, 'assets');
@@ -81,11 +102,13 @@ function preloadsFor(chunkName, route) {
 // A replacer FUNCTION is required: a string replacement would interpret `$&`,
 // "$`", "$'" and $<n> sequences inside appHtml as substitution patterns.
 function writePrerendered(file, appHtml, route, chunkName) {
-  const head = [headForRoute(appHtml, route), ...preloadsFor(chunkName, route)].join('\n    ');
+  const { head: metadata, body } = splitMetadata(appHtml, route);
+  const head = [metadata, ...preloadsFor(chunkName, route)].join('\n    ');
   const out = indexHtml
     .replace(/<title>[\s\S]*?<\/title>/i, '')
     .replace('</head>', () => `    ${head}\n</head>`)
-    .replace(ROOT_MARKER, () => `<div id="root">${appHtml}</div>`);
+    .replace(ROOT_MARKER, () => `<div id="root">${body}</div>`);
+  checkSingleMetadata(out, route);
   fs.writeFileSync(file, out);
   return Buffer.byteLength(out);
 }

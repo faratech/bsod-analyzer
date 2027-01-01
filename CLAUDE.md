@@ -145,6 +145,10 @@ prerendered HTML per route (`dist/index.prerendered.html`,
 route its own prerendered markup from memory with strong ETags (304s on
 If-None-Match); in development it reads from disk. Each route must get its own
 prerendered markup — never another route's — or hydration mismatches.
+The prerender moves each route's title/description/canonical/social tags out of
+`#root` into the document head, marked `data-prerendered`; `<SEO>` drops them
+(`utils/prerenderedHead.ts`) once React has added its own set. Both steps are
+needed for one canonical per page; the build fails on a duplicate.
 
 ### Analyzer live view
 

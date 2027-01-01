@@ -62,6 +62,17 @@ setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
 
 const fail = (msg) => { console.error(`❌ HYDRATION CHECK FAILED: ${msg}`); process.exit(1); };
 
+// The shipped head's metadata, and the check that React's own set replaced it
+// instead of joining it (utils/prerenderedHead.ts).
+const headTags = (doc) => [...doc.head.querySelectorAll('title, meta, link[rel="canonical"]')]
+  .map((tag) => tag.outerHTML).join('');
+const checkSingleHeadTags = (route) => {
+  for (const selector of ['title', 'meta[name="description"]', 'link[rel="canonical"]', 'meta[property="og:url"]']) {
+    const count = document.querySelectorAll(selector).length;
+    if (count > 1) fail(`${route}: ${count} "${selector}" tags after the page mounted, expected 1.`);
+  }
+};
+
 const { render, clientApp } = await import(ssrEntry);
 const { renderToString } = await import('react-dom/server');
 const { hydrateRoot } = await import('react-dom/client');
@@ -82,6 +93,13 @@ console.log(`✓ server/client first render identical (${serverHtml.length} char
 // --- Check 2: real hydrateRoot under jsdom, fail on any hydration warning ---
 const rootEl = document.getElementById('root');
 rootEl.innerHTML = serverHtml;
+const homeFile = path.join(root, 'dist', 'index.prerendered.html');
+const hasHome = fs.existsSync(homeFile);
+if (hasHome) {
+  const shippedHome = new JSDOM(fs.readFileSync(homeFile, 'utf-8'));
+  document.head.innerHTML = headTags(shippedHome.window.document);
+  shippedHome.window.close();
+}
 
 const errors = [];
 const origError = console.error;
@@ -104,6 +122,7 @@ if (hydrationErrors.length) {
 }
 
 console.log('✓ hydrateRoot completed with no hydration mismatch');
+if (hasHome) checkSingleHeadTags('/');
 homeRoot.unmount();
 
 // --- Check 3: every prerendered inner route, from the shipped HTML ---
@@ -128,6 +147,7 @@ for (const f of files) {
   const route = '/' + f.replace(/\.html$/, '');
   const shipped = new JSDOM(fs.readFileSync(path.join(prerenderedDir, f), 'utf-8'));
   const markup = shipped.window.document.getElementById('root')?.innerHTML;
+  const metadata = headTags(shipped.window.document);
   shipped.window.close();
   if (!markup) fail(`${f} has no prerendered #root markup.`);
   if (markup.includes('<!--$?-->') || markup.includes('hidden id="S:')) {
@@ -135,6 +155,7 @@ for (const f of files) {
   }
 
   window.history.replaceState(null, '', route);
+  document.head.innerHTML = metadata;
   rootEl.innerHTML = markup;
   errors.length = 0;
   const routeRoot = hydrateRoot(rootEl, clientApp(), { onRecoverableError });
@@ -146,6 +167,7 @@ for (const f of files) {
     hydrationErrors.forEach((e) => console.error('  • ' + e.slice(0, 200)));
     fail(`${route}: ${hydrationErrors.length} hydration error(s) reported by React.`);
   }
+  checkSingleHeadTags(route);
   routeRoot.unmount();
   console.log(`✓ ${route} hydrated with no hydration mismatch`);
 }
