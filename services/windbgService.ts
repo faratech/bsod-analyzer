@@ -15,8 +15,11 @@ import { sha256Hex } from '../shared/hash.js';
 // The upstream API allows MAX_JOB_DURATION=360s per job on top of unbounded
 // queue wait, so a 5-minute budget used to abandon jobs that were still going
 // to complete successfully (and cache their results).
-const POLL_INTERVAL_MS = 10000; // Poll every 10 seconds (was 3s, increased to reduce load)
-const MAX_POLL_ATTEMPTS = 60; // Max 10 minutes of polling (60 * 10s = 600s), then fallback to local analysis
+const POLL_INTERVAL_MS = 10000;
+// Most jobs finish within a minute, so the first polls come faster (#437).
+const FAST_POLL_INTERVAL_MS = 2000;
+const FAST_POLL_WINDOW_MS = 40000;
+const POLL_BUDGET_MS = 600000; // 10 minutes of polling, then fallback to local analysis
 // The upload is bounded by inactivity, not by a total timer (#234): a large
 // dump on a slow uplink may take minutes to send, which is fine while bytes keep
 // moving. Once the body is sent, the server still buffers it and submits it to
@@ -735,12 +738,14 @@ export async function analyzeWithWinDBG(
 
         let lastStatus = 'pending';
         let statusResult: WinDBGStatusResponse | null = null;
+        const pollStartedAt = Date.now();
+        const polledMs = () => Date.now() - pollStartedAt;
         let attempts = 0;
         let authRefreshes = 0;
         const MAX_AUTH_REFRESHES = 2; // hard cap that never replenishes
         let consecutiveFailures = 0;
 
-        while (attempts < MAX_POLL_ATTEMPTS) {
+        while (polledMs() < POLL_BUDGET_MS) {
             attempts++;
             if (timedOut) {
                 throw new Error('WinDBG analysis timed out - stopping background polling');
@@ -751,7 +756,7 @@ export async function analyzeWithWinDBG(
             if (runSignal.aborted) {
                 throw createCancelledError();
             }
-            console.log(`[WinDBG] Polling attempt ${attempts}/${MAX_POLL_ATTEMPTS}...`);
+            console.log(`[WinDBG] Polling attempt ${attempts}...`);
 
             // Add cache-busting timestamp to prevent browser/CDN caching
             const cacheBuster = Date.now();
@@ -815,7 +820,7 @@ export async function analyzeWithWinDBG(
                     onProgress?.('processing', 'WinDBG is analyzing your dump file...');
                 } else if (result.data.status === 'pending') {
                     const queuePos = result.data.queue_position;
-                    const elapsed = attempts * 10;
+                    const elapsed = Math.round(polledMs() / 1000);
                     if (queuePos !== undefined && queuePos > 0) {
                         onProgress?.('queued', `Queued for analysis (position ${queuePos}) — ${elapsed}s elapsed`);
                     } else {
@@ -838,11 +843,11 @@ export async function analyzeWithWinDBG(
                 throw failure;
             }
 
-            await sleep(POLL_INTERVAL_MS, runSignal);
+            await sleep(polledMs() < FAST_POLL_WINDOW_MS ? FAST_POLL_INTERVAL_MS : POLL_INTERVAL_MS, runSignal);
         }
 
         if (!statusResult) {
-            throw new Error(`WinDBG analysis timed out after ${Math.round(MAX_POLL_ATTEMPTS * POLL_INTERVAL_MS / 60000)} minutes - falling back to local analysis`);
+            throw new Error(`WinDBG analysis timed out after ${Math.round(POLL_BUDGET_MS / 60000)} minutes - falling back to local analysis`);
         }
 
         // Stage 3: Download the analysis

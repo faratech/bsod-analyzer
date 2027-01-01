@@ -183,6 +183,23 @@ test('WinDBG status poll retries every Cloudflare origin-not-reached status (#33
   assert.equal(calls, 3);
 });
 
+test('a status-only poll asks for the job without its result, on every attempt; other reads do not (#437)', async () => {
+  const urls = [];
+  const answers = [502, 200, 200];
+  const fetchImpl = async url => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ job_id: 'WF-1', status: 'running' }), { status: answers.shift() });
+  };
+  const job = await getWinDbgJob({ baseUrl: 'https://x', apiKey: 'k', jobId: 'WF-1', statusOnly: true, fetchImpl });
+  assert.equal(job.status, 'running');
+  await getWinDbgJob({ baseUrl: 'https://x', apiKey: 'k', jobId: 'WF-1', fetchImpl });
+  assert.deepEqual(urls, [
+    'https://x/api/v1/jobs/WF-1?view=status',
+    'https://x/api/v1/jobs/WF-1?view=status',
+    'https://x/api/v1/jobs/WF-1'
+  ]);
+});
+
 test('WinDBG submit can disable retries for a non-idempotent durable handoff', async () => {
   let calls = 0;
   const fetchImpl = async () => {

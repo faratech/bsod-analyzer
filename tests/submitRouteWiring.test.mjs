@@ -52,3 +52,15 @@ test('/api/analyze answers an unconfirmed submit with the held 409 before readin
   assert.ok(body.includes(`res.set(${name}.headers)`), body);
   assert.ok(body.includes(`return res.status(${name}.status).json(${name}.body)`), body);
 });
+
+// #437: the browser's status route reads only status fields, so it polls
+// without the result. The download route and the /api/analyze resolver (one
+// GET for status and analysis) read the result from the same answer.
+test('only the browser status route polls WinDBG with statusOnly (#437)', () => {
+  const statusOnly = root => find(root, node => node.type === 'CallExpression' && node.callee.name === 'getWinDbgJob')
+    .map(({ node }) => node.arguments[0].properties.some(p => p.key.name === 'statusOnly' && p.value.value === true));
+  const handler = path => routes('get').find(entry => entry.path === path).call.arguments.at(-1);
+  assert.deepEqual(statusOnly(handler('/api/windbg/status')), [true]);
+  assert.deepEqual(statusOnly(handler('/api/windbg/download')), [false]);
+  assert.deepEqual(statusOnly(topLevelInit('externalJobResolver')), [false]);
+});

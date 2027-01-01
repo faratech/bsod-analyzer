@@ -226,10 +226,13 @@ function isRetryablePollError(error, signal) {
   return true;
 }
 
+// statusOnly leaves the (large) result out of the answer. An older WinDbg-API
+// ignores it and sends the full job, so callers must not rely on its absence.
 async function getWinDbgJob({
   baseUrl,
   apiKey,
   jobId,
+  statusOnly = false,
   fetchImpl = fetch,
   signal
 }) {
@@ -248,11 +251,12 @@ async function getWinDbgJob({
   // A single transient failure during a multi-minute poll window must not
   // abort an otherwise healthy analysis, so tolerate brief upstream blips.
   const maxAttempts = 3;
+  const url = winDbgApiUrl(baseUrl, `/jobs/${encodeURIComponent(jobId)}`) + (statusOnly ? '?view=status' : '');
   let lastError;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      const response = await fetchImpl(winDbgApiUrl(baseUrl, `/jobs/${encodeURIComponent(jobId)}`), {
+      const response = await fetchImpl(url, {
         headers,
         signal
       });

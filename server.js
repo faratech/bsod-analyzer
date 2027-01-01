@@ -3150,6 +3150,7 @@ app.get('/api/windbg/status', windbgPollLimiter, requireSession, async (req, res
       baseUrl: WINDBG_API_BASE_URL,
       apiKey: WINDBG_API_KEY,
       jobId: upstreamJobId,
+      statusOnly: true,
       signal: timeoutSignal(WINDBG_POLL_TIMEOUT_MS)
     });
     const result = toLegacyWinDbgStatusResponse(job, uid);

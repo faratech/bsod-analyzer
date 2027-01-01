@@ -14,8 +14,9 @@ up before the layer it depends on has reached a terminal decision.
 
 | Layer | Constant | Where | Value |
 |-------|----------|-------|-------|
-| Browser | `POLL_INTERVAL_MS` | `services/windbgService.ts` | 10s |
-| Browser | `MAX_POLL_ATTEMPTS` | `services/windbgService.ts` | 60 → **600s** poll budget |
+| Browser | `FAST_POLL_INTERVAL_MS` / `FAST_POLL_WINDOW_MS` | `services/windbgService.ts` | 2s between status polls for the first 40s |
+| Browser | `POLL_INTERVAL_MS` | `services/windbgService.ts` | 10s after that, and after every failed poll |
+| Browser | `POLL_BUDGET_MS` | `services/windbgService.ts` | **600s** poll budget, by the clock |
 | Browser | `WINDBG_TOTAL_TIMEOUT_MS` | `services/windbgService.ts` | **660s** hard cap on polling + download, armed when the upload answers |
 | Browser | `uploadPhaseBudgetMs(size)` | `services/windbgService.ts` | upload-phase hard cap: 660s + file size at `MIN_UPLOAD_BYTES_PER_SECOND` (32 KiB/s) |
 | Browser | `UPLOAD_INACTIVITY_TIMEOUT_MS` | `services/windbgService.ts` | 60s without upload progress |
@@ -57,8 +58,20 @@ submits a new job rather than picking up the finished one.
   abandoning it.
 
 In both cases the invariant is: **browser budget ≥ server terminal time + one poll interval +
-download time**, and `WINDBG_POLL_TIMEOUT_MS` (per status call) stays well under
-`POLL_INTERVAL_MS` so a slow status call fails fast and the next poll retries with fresh state.
+download time**. Polls never overlap: the next one is scheduled after the previous answer, so a
+slow status call (at most `WINDBG_POLL_TIMEOUT_MS`) delays polling and counts against the budget.
+
+## Status poll volume (issue #437)
+
+One analysis makes at most 76 status polls (21 in the first 40s, then one every 10s) plus at most
+3 download attempts, all counted by `windbgPollLimiter` (`WINDBG_POLL_RATE_LIMIT_MAX`, 600 per
+address per 15 minutes). A browser runs two analyses at once, so long jobs stay near 250 in a
+window. Jobs of about 40s cost about 22 requests each, so an address reaches the limit at about 27 of
+them in 15 minutes; a refused poll (429) is retried after 10s, three times, before the browser
+falls back to local analysis.
+
+The site's status route asks WinDbg-API for `GET /jobs/{id}?view=status` (the same JSON without
+`result`); older WinDbg-API versions ignore the parameter and send the whole job.
 
 ## Already implemented (this change set)
 
