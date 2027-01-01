@@ -1,4 +1,4 @@
-import { extractFullAnalyzeOutput, stackCallSite } from './windbgApiClient.js';
+import { extractFaultAddress, extractFullAnalyzeOutput, stackCallSite } from './windbgApiClient.js';
 import { extractWinDbgWindowsVersion } from './windowsVersion.js';
 
 function stringValue(value) {
@@ -254,11 +254,10 @@ function parseWinDbgOutput(output) {
     result.imageBuild = compactWindowsBuild(result.imageVersion);
   }
 
-  const faultAddress = output.match(/TRAP_FRAME:.*Rip\s*=\s*([0-9a-fA-F`]+)/i)
-    || output.match(/FAULTING_IP:\s*\S+\s*([0-9a-fA-F`]+)/i)
-    || output.match(/READ_ADDRESS:\s*([0-9a-fA-F`]+)/i)
-    || output.match(/WRITE_ADDRESS:\s*([0-9a-fA-F`]+)/i);
-  setString(result, 'faultAddress', faultAddress?.[1]);
+  setString(result, 'faultAddress', output.match(/TRAP_FRAME:.*Rip\s*=\s*([0-9a-fA-F`]+)/i)?.[1]
+    || output.match(/FAULTING_IP:\s*\S+\s*([0-9a-fA-F`]+)/i)?.[1]
+    || extractFaultAddress(output, /READ_ADDRESS:/i)
+    || extractFaultAddress(output, /WRITE_ADDRESS:/i));
 
   const systemInfo = {};
   setString(systemInfo, 'processName', output.match(/PROCESS_NAME:[ \t]*(\S[^\r\n]*)/i)?.[1].trim());

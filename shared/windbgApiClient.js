@@ -946,6 +946,7 @@ export {
   extractFullAnalyzeOutput,
   extractRelevantWinDbgSignal,
   extractRelevantWinDbgSignalText,
+  extractFaultAddress,
   extractWinDbgAnalysisPackage,
   extractWinDbgAnalysisText,
   getWinDbgJob,
