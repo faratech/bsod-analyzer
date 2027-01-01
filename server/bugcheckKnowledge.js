@@ -39,6 +39,9 @@ export const BUGCHECK_MEANINGS = {
   '0x1A0': 'The terminal topology manager saw device operations (display, input) miss their timeout — often display or input drivers.',
   '0x1A6': 'Live dump: the Bluetooth radio driver (bthport.sys) reset the radio to recover from an internal error; the system kept running.',
   '0x1C8': 'The power button was held (about 7 seconds) to force a crash dump, usually because the system had hung; the dump records that action, not what went wrong first, so the original cause is unknown.',
+  '0x11C8': 'Live dump: the power button was held to capture what the system was doing, usually because it had stopped responding; the system kept running. The dump records that action, not what went wrong first.',
+  '0x21C8': 'Live dump: the black-screen hotkey was pressed to capture what the system was doing, usually because the screen had gone black; the system kept running. The dump records that action, not what went wrong first.',
+  '0xDEADDEAD': 'The user forced the crash from the keyboard hotkey or a debugger; the dump records that action, not a fault.',
 };
 
 const LABEL_FALLBACKS = [
