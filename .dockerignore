@@ -18,3 +18,5 @@ cache-zstd-dictionary*
 private/
 .claude/
 dist-ssr
+# Git submodule, not needed by the build
+windbg-server/
