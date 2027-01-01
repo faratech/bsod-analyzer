@@ -212,6 +212,39 @@ function handleQuery(hash: string): string {
     return handle ? `&h=${encodeURIComponent(handle)}` : '';
 }
 
+function requestJobStatus(uid: string, signal: AbortSignal): Promise<Response> {
+    // Cache-busting timestamp to prevent browser/CDN caching
+    return fetch(`/api/windbg/status?uid=${encodeURIComponent(uid)}${handleQuery(uid)}&_t=${Date.now()}`, {
+        credentials: 'include',
+        cache: 'no-store',
+        signal
+    });
+}
+
+// Hashes of files whose accepted job this page has not seen finish or fail: a
+// run that was cancelled, ran out of time or lost the connection leaves the job
+// running upstream, and uploading the file again would queue a second one.
+const unfinishedJobs = new Set<string>();
+
+// The uid of such a job for `file`, or null when the file has to be uploaded:
+// none is known, it failed meanwhile, or the server refuses it (another
+// session, expired handle, job gone).
+async function findUnfinishedJob(file: File, signal: AbortSignal): Promise<string | null> {
+    if (unfinishedJobs.size === 0) return null;
+    const uid = await generateFileHash(file);
+    if (!unfinishedJobs.has(uid)) return null;
+    try {
+        const response = await requestJobStatus(uid, signal);
+        if (TRANSIENT_HTTP_STATUSES.has(response.status)) return uid;
+        const result: WinDBGStatusResponse | null = response.ok ? await response.json() : null;
+        if (result?.success && result.data?.status !== 'failed') return uid;
+    } catch {
+        return uid; // a network blip or a cancel: the poll loop handles both
+    }
+    unfinishedJobs.delete(uid);
+    return null;
+}
+
 // Resolves after `ms`, or as soon as `signal` aborts (callers then check it).
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     return new Promise(resolve => {
@@ -656,12 +689,21 @@ export async function analyzeWithWinDBG(
 
     const analysisPromise = (async (): Promise<WinDBGAnalysisResult> => {
     try {
-        // Stage 1: Upload
-        onProgress?.('uploading', `Uploading ${file.name} to WinDBG server...`);
+        // Stage 1: Upload, unless an earlier run's job for this file still runs
         let uploadResult: WinDBGUploadResponse | null = null;
+        const unfinishedUid = await findUnfinishedJob(file, runSignal);
+        if (unfinishedUid) {
+            console.log('[WinDBG] Resuming the job already accepted for this file');
+            uploadResult = {
+                success: true,
+                data: { uid: unfinishedUid, filename: file.name, size: file.size, status: 'pending', total_pending: 0 }
+            };
+        } else {
+            onProgress?.('uploading', `Uploading ${file.name} to WinDBG server...`);
+        }
         let busyRetries = 0;
         let retryableRetries = 0;
-        for (;;) {
+        while (!uploadResult) {
             try {
                 uploadResult = await uploadToWinDBG(file, onUploadProgress, runSignal);
                 break;
@@ -728,6 +770,7 @@ export async function analyzeWithWinDBG(
         }
 
         const uid = uploadResult.data.uid;
+        unfinishedJobs.add(uid);
 
         // Stage 2: Poll for completion
         // Same rule as the poll loop: 0 or a missing position means unknown (#271).
@@ -758,15 +801,9 @@ export async function analyzeWithWinDBG(
             }
             console.log(`[WinDBG] Polling attempt ${attempts}...`);
 
-            // Add cache-busting timestamp to prevent browser/CDN caching
-            const cacheBuster = Date.now();
             let response: Response;
             try {
-                response = await fetch(`/api/windbg/status?uid=${encodeURIComponent(uid)}${handleQuery(uid)}&_t=${cacheBuster}`, {
-                    credentials: 'include',
-                    cache: 'no-store',
-                    signal: runSignal
-                });
+                response = await requestJobStatus(uid, runSignal);
             } catch (error) {
                 if (runSignal.aborted) throw createCancelledError();
                 // Network blip: the upstream job keeps running, so poll again.
@@ -836,6 +873,7 @@ export async function analyzeWithWinDBG(
             }
 
             if (result.data?.status === 'failed') {
+                unfinishedJobs.delete(uid);
                 const failure = new Error(
                     result.data.error_message || 'Analysis failed on server'
                 ) as Error & { errorCategory?: string };
@@ -858,7 +896,10 @@ export async function analyzeWithWinDBG(
             throw createCancelledError();
         }
         onProgress?.('downloading', 'Downloading WinDBG analysis...');
-        const downloadedAnalysis = await downloadAnalysis(uid, runSignal);
+        const downloadedAnalysis = await downloadAnalysis(uid, runSignal).finally(() => {
+            // Over either way, unless this run was stopped during the download.
+            if (!runSignal.aborted) unfinishedJobs.delete(uid);
+        });
 
         onProgress?.('complete', 'WinDBG analysis complete');
 

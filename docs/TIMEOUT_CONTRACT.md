@@ -45,7 +45,11 @@ What remains: queue wait upstream counts against the 600s poll budget. A job tha
 more than about 180s in the WinDbg-API queue before cdb starts can still be abandoned
 before the server's 420s terminal decision, and the browser falls back to local analysis.
 The analysis cache is off (`redis.cfg` = `disabled`), so a re-upload of the same file
-submits a new job rather than picking up the finished one.
+submits a new job rather than picking up the finished one. Within one page the browser avoids
+that re-upload: it remembers (in memory, by file hash) the jobs it has not seen finish or fail,
+and a retry after a cancel, the poll ceiling or an outage polls that job again with a new budget.
+It uploads the file again when the job failed meanwhile or the status route refuses it (new
+session, expired handle, job gone).
 
 ## Options considered
 
