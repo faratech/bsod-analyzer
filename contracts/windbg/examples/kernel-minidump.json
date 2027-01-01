@@ -1,0 +1,226 @@
+{
+  "description": "A kernel minidump: crash stack from kv with an inline frame, a read address that is only on the last line of its block, a process name with a space and an operating system banner with a service pack.",
+  "input": {
+    "exit_code": 0,
+    "timed_out": false,
+    "sections": {
+      "STEP_01_vertarget": "Windows 7 Kernel Version 7601 (Service Pack 1) MP (8 procs) Free x64\nProduct: Server, suite: TerminalServer\nEdition build lab: 7601.24384.amd64fre.win7sp1_ldr_escrow.190220-1800\nKernel base = 0xfffff800`1780c000 PsLoadedModuleList = 0xfffff800`17a45c90\nDebug session time: Thu Jan  1 12:00:00.000 2026 (UTC + 0:00)\nSystem Uptime: 1 days 2:03:04.057\n",
+      "STEP_02_bugcheck": "Bugcheck code 0000000A\nArguments 00000000`00000054 00000000`00000002 00000000`00000000 fffff800`17877c00\n",
+      "STEP_03_sysinfo_machineid": "Machine ID Information [From Smbios 2.7, DMIVersion 39, Size=2048]\nBiosVendor = Example BIOS Vendor\nBiosVersion = 1.0\nBiosReleaseDate = 01/01/2020\nSystemManufacturer = Example Manufacturer\nSystemProductName = Example Model\nBaseBoardManufacturer = Example Manufacturer\nBaseBoardProduct = Example Board\n",
+      "STEP_04_sysinfo_cpuinfo": "[CPU Information]\n~MHz = REG_DWORD 3400\nProcessorNameString = REG_SZ Example CPU @ 3.40GHz\n",
+      "STEP_05_analyze_v": "*******************************************************************************\n*                                                                             *\n*                        Bugcheck Analysis                                    *\n*                                                                             *\n*******************************************************************************\n\nIRQL_NOT_LESS_OR_EQUAL (a)\nAn attempt was made to access a pageable (or completely invalid) address at an\ninterrupt request level (IRQL) that is too high.  This is usually\ncaused by drivers using improper addresses.\nIf a kernel debugger is available get the stack backtrace.\nArguments:\nArg1: 0000000000000054, memory referenced\nArg2: 0000000000000002, IRQL\nArg3: 0000000000000000, bitfield :\n\tbit 0 : value 0 = read operation, 1 = write operation\n\tbit 3 : value 0 = not an execute operation, 1 = execute operation (only on chips which support this level of status)\nArg4: fffff80017877c00, address which referenced memory\n\nDebugging Details:\n------------------\n\n\nKEY_VALUES_STRING: 1\n\n    Key  : Analysis.Version.Ext\n    Value: 1.2506.23.1\n\n    Key  : Bugcheck.Code.LegacyAPI\n    Value: 0xa\n\n    Key  : Failure.Bucket\n    Value: 0xA_termdd!IcaChannelInputInternal\n\n    Key  : Failure.Exception.IP.Address\n    Value: 0xfffff80017877c00\n\n    Key  : Failure.Exception.IP.Module\n    Value: nt\n\n    Key  : Failure.Exception.IP.Offset\n    Value: 0x6bc00\n\n    Key  : Failure.Hash\n    Value: {865a3bbc-3159-4dee-31c9-d517d040e2af}\n\n    Key  : Hypervisor.Flags.ValueHex\n    Value: 0x0\n\n    Key  : WER.System.BIOSRevision\n    Value: 5.6.0.0\n\n\nBUGCHECK_CODE:  a\n\nBUGCHECK_P1: 54\n\nBUGCHECK_P2: 2\n\nBUGCHECK_P3: 0\n\nBUGCHECK_P4: fffff80017877c00\n\nFILE_IN_CAB:  010126-10000-01.dmp\n\nFAULTING_THREAD:  fffffa8029ed9590\n\nREAD_ADDRESS: fffff80017aa9300: Unable to get MiVisibleState\nGetUlongPtrFromAddress: unable to read from fffff80017aa9300\nGetUlongPtrFromAddress: unable to read from fffff80017aa92f0\nGetUlongPtrFromAddress: unable to read from fffff80017aa94a8\n 0000000000000054 \n\nCUSTOMER_CRASH_COUNT:  1\n\nPROCESS_NAME:  Example App.exe\n\nSTACK_TEXT:  \nfffff880`0d158418 fffff800`178adf69     : 00000000`0000000a 00000000`00000054 00000000`00000002 00000000`00000000 : nt!KeBugCheckEx\nfffff880`0d158420 fffff800`178abd88     : 00000000`00000000 00000000`00000054 bf7f0291`baa95500 00000000`00000001 : nt!KiBugCheckDispatch+0x69\nfffff880`0d158560 fffff800`17877c00     : 00000000`00000080 00000000`00000001 00000000`00000001 00000000`00000000 : nt!KiPageFault+0x448\nfffff880`0d1586f0 fffff800`178cd091     : fffffa80`22be8d80 00000000`00000002 fffffa80`22be9170 fffff880`0d158770 : nt!IoBoostThreadIoPriority+0x210\nfffff880`0d1588a0 fffff800`17834371     : fffffa80`2712fa28 00000000`00000001 00000000`00000000 fffff880`01ede180 : nt! ?? ::FNODOBFM::`string'+0x1ab11\nfffff880`0d1588e0 fffff800`1783461f     : ffffffff`ffb3b4c0 fffffa80`29eb6fa0 fffffa80`2712fa28 fffff880`0d158b40 : nt!ExpWaitForResource+0x8d\nfffff880`0d158950 fffff800`178344ab     : fffff880`0d158b40 fffffa80`29b86210 fffffa80`2712fa10 fffffa80`00000055 : nt!ExAcquireResourceExclusiveLite+0x14f\nfffff880`0d1589c0 fffff880`0329ef4b     : fffffa80`29b86210 00000000`0000001f 00000000`00000000 fffff880`0d158b60 : nt!ExEnterCriticalRegionAndAcquireResourceExclusive+0x1b\nfffff880`0d1589f0 fffff880`0329ee01     : fffffa80`73541a40 fffff880`032a218f 00000000`00000000 fffffa80`2a22ef3c : termdd!IcaChannelInputInternal+0x137\nfffff880`0d158ad0 fffff880`05c2825e     : fffff8a0`3dbef1d0 fffff8a0`3dbef1d0 00000000`00000001 fffff8a0`3dbef3a8 : termdd!IcaChannelInput+0xdd\nfffff880`0d158b10 fffff880`05c273fc     : fffff880`0d158c30 fffff8a0`3f689b50 00000000`00000001 00000000`00000000 : RDPWD!HandleDisconnectProviderUlt+0xe2\nfffff880`0d158ba0 fffff880`05c26fe4     : 00000000`00000009 00000000`00000000 00000000`00000000 fffff880`05dcb0a9 : RDPWD!RecognizeMCSFrame+0x50\nfffff880`0d158be0 fffff880`032a21f8     : fffff8a0`3d845000 fffffa80`73541a40 fffffa80`1e7d8770 fffff880`05dc9f00 : RDPWD!MCSIcaRawInputWorker+0x3d4\nfffff880`0d158c80 fffff880`05dc9900     : 00000000`00000000 fffff880`0d158db0 fffff880`0d158da8 49a0d0e2`4b7fe9aa : termdd!IcaRawInput+0x50\nfffff880`0d158cb0 fffff880`05dc8dde     : fffffa80`0000016b 00000000`00000000 00000000`00000000 fffffa80`29b555e0 : tssecsrv!CRawInputDM::PassDataToServer+0x2c\nfffff880`0d158ce0 fffff880`05dc87c2     : 00000000`00000003 fffff880`00000e18 fffffa80`0000012d fffff880`00000e18 : tssecsrv!CFilter::FilterIncomingData+0x122\nfffff880`0d158d90 fffff880`032a21f8     : 00000000`00000000 fffffa80`2938b290 00000000`00000000 00000000`00000000 : tssecsrv!ScrRawInput+0x82\nfffff880`0d158e00 fffff880`06c024bd     : fffffa80`29beba80 fffffa80`29b55438 00000000`00000103 fffffa80`29beba80 : termdd!IcaRawInput+0x50\nfffff880`0d158e30 00000000`00000000     : 00000000`00000000 00000000`00000000 00000000`00000000 00000000`00000000 : tdtcp!TdInputThread+0x465\n\n\nSYMBOL_NAME:  termdd!IcaChannelInputInternal+137\n\nMODULE_NAME: termdd\n\nIMAGE_NAME:  termdd.sys\n\nIMAGE_VERSION:  6.1.7601.17514\n\nSTACK_COMMAND: .process /r /p 0xfffffa801bad8b00; .thread 0xfffffa8029ed9590 ; kb\n\nBUCKET_ID_FUNC_OFFSET:  137\n\nFAILURE_BUCKET_ID:  0xA_termdd!IcaChannelInputInternal\n\nOS_VERSION:  7.1.7601.24384\n\nBUILDLAB_STR:  win7sp1_ldr_escrow\n\nOSPLATFORM_TYPE:  x64\n\nOSNAME:  Windows 7\n\nFAILURE_ID_HASH:  {865a3bbc-3159-4dee-31c9-d517d040e2af}\n\nFollowup:     MachineOwner\n---------\n",
+      "STEP_06_kv": " # Child-SP          RetAddr               : Args to Child                                                           : Call Site\n00 fffff880`0d158418 fffff800`178adf69     : 00000000`0000000a 00000000`00000054 00000000`00000002 00000000`00000000 : nt!KeBugCheckEx\n01 fffff880`0d158420 fffff800`178abd88     : 00000000`00000000 00000000`00000054 bf7f0291`baa95500 00000000`00000001 : nt!KiBugCheckDispatch+0x69\n02 fffff880`0d158560 fffff800`17877c00     : 00000000`00000080 00000000`00000001 00000000`00000001 00000000`00000000 : nt!KiPageFault+0x448 (TrapFrame @ fffff880`0d158560)\n03 fffff880`0d1586f0 fffff800`178cd091     : fffffa80`22be8d80 00000000`00000002 fffffa80`22be9170 fffff880`0d158770 : nt!IoBoostThreadIoPriority+0x210\n04 fffff880`0d1588a0 fffff800`17834371     : fffffa80`2712fa28 00000000`00000001 00000000`00000000 fffff880`01ede180 : nt! ?? ::FNODOBFM::`string'+0x1ab11\n05 fffff880`0d1588e0 fffff800`1783461f     : ffffffff`ffb3b4c0 fffffa80`29eb6fa0 fffffa80`2712fa28 fffff880`0d158b40 : nt!ExpWaitForResource+0x8d\n06 fffff880`0d158950 fffff800`178344ab     : fffff880`0d158b40 fffffa80`29b86210 fffffa80`2712fa10 fffffa80`00000055 : nt!ExAcquireResourceExclusiveLite+0x14f\n07 fffff880`0d1589c0 fffff880`0329ef4b     : fffffa80`29b86210 00000000`0000001f 00000000`00000000 fffff880`0d158b60 : nt!ExEnterCriticalRegionAndAcquireResourceExclusive+0x1b\n08 fffff880`0d1589f0 fffff880`0329ee01     : fffffa80`73541a40 fffff880`032a218f 00000000`00000000 fffffa80`2a22ef3c : termdd!IcaChannelInputInternal+0x137\n09 (Inline Function) --------`--------     : --------`-------- --------`-------- --------`-------- --------`-------- : termdd!IcaLockChannel+0x1f\n0a fffff880`0d158ad0 fffff880`05c2825e     : fffff8a0`3dbef1d0 fffff8a0`3dbef1d0 00000000`00000001 fffff8a0`3dbef3a8 : termdd!IcaChannelInput+0xdd\n0b fffff880`0d158b10 fffff880`05c273fc     : fffff880`0d158c30 fffff8a0`3f689b50 00000000`00000001 00000000`00000000 : RDPWD!HandleDisconnectProviderUlt+0xe2\n0c fffff880`0d158ba0 fffff880`05c26fe4     : 00000000`00000009 00000000`00000000 00000000`00000000 fffff880`05dcb0a9 : RDPWD!RecognizeMCSFrame+0x50\n",
+      "STEP_07_thread": "THREAD fffffa8029ed9590  Cid 0e14.743a4  Teb: 000007ffffdc0000 Win32Thread: 0000000000000000 RUNNING on processor 3\nIRP List:\n    Unable to read nt!_IRP @ fffffa8072da31e0\nNot impersonating\nGetUlongFromAddress: unable to read from fffff800179ebc20\nOwning Process            fffffa801bad8b00       Image:         Example App.exe\nAttached Process          N/A            Image:         N/A\nfffff78000000000: Unable to get shared data\nWait Start TickCount      82794408     \nContext Switch Count      31615          IdealProcessor: 0             \nReadMemory error: Cannot get nt!KeMaximumIncrement value.\nUserTime                  00:00:00.000\nKernelTime                00:00:00.000\nWin32 Start Address 0x000007fedee82f50\nStack Init fffff8800d159c70 Current fffff8800d158b30\nBase fffff8800d15a000 Limit fffff8800d154000 Call 0000000000000000\nPriority 9  BasePriority 8  IoPriority 2  PagePriority 5\nChild-SP          RetAddr               : Args to Child                                                           : Call Site\nfffff880`0d158418 fffff800`178adf69     : 00000000`0000000a 00000000`00000054 00000000`00000002 00000000`00000000 : nt!KeBugCheckEx\nfffff880`0d158420 fffff800`178abd88     : 00000000`00000000 00000000`00000054 bf7f0291`baa95500 00000000`00000001 : nt!KiBugCheckDispatch+0x69\nfffff880`0d158560 fffff800`17877c00     : 00000000`00000080 00000000`00000001 00000000`00000001 00000000`00000000 : nt!KiPageFault+0x448 (TrapFrame @ fffff880`0d158560)\nfffff880`0d1586f0 fffff800`178cd091     : fffffa80`22be8d80 00000000`00000002 fffffa80`22be9170 fffff880`0d158770 : nt!IoBoostThreadIoPriority+0x210\nfffff880`0d1588a0 fffff800`17834371     : fffffa80`2712fa28 00000000`00000001 00000000`00000000 fffff880`01ede180 : nt! ?? ::FNODOBFM::`string'+0x1ab11\n",
+      "STEP_08_lm": "start             end                 module name\nfffff800`1780c000 fffff800`17de8000   nt         (pdb symbols)          C:\\Symbols\\ntkrnlmp.pdb\\ECE191A20CFF4465AE46DF96C22638451\\ntkrnlmp.pdb\nfffff800`17de8000 fffff800`17e30000   hal        (deferred)             \nfffff880`0141b000 fffff880`015c2000   Ntfs       (deferred)             \nfffff880`0329c000 fffff880`032b0000   termdd     (pdb symbols)          C:\\Symbols\\termdd.pdb\\F0AB64EA94314CFDB4173FF70114F37E1\\termdd.pdb\nfffff880`05c00000 fffff880`05c3a000   RDPWD      (pdb symbols)          C:\\Symbols\\RDPWD.pdb\\947CD70EFF9C4971B55062019CABDEC71\\RDPWD.pdb\nfffff880`05dc7000 fffff880`05dd6000   tssecsrv   (pdb symbols)          C:\\Symbols\\tssecsrv.pdb\\5D526F71905A4CC9890286583BDB27301\\tssecsrv.pdb\nfffff880`06c00000 fffff880`06c0b000   tdtcp      (pdb symbols)          C:\\Symbols\\tdtcp.pdb\\F589F84CAD8B442E9477D33DEC6A24B61\\tdtcp.pdb\n",
+      "STEP_09_lmv": "start             end                 module name\nfffff800`1780c000 fffff800`17de8000   nt         (pdb symbols)          C:\\Symbols\\ntkrnlmp.pdb\\ECE191A20CFF4465AE46DF96C22638451\\ntkrnlmp.pdb\n    Loaded symbol image file: ntkrnlmp.exe\n    Mapped memory image file: C:\\Symbols\\ntkrnlmp.exe\\5C6E1CBD5dc000\\ntkrnlmp.exe\n    Image path: ntkrnlmp.exe\n    Image name: ntkrnlmp.exe\n    Browse all global symbols  functions  data  Symbol Reload\n    Timestamp:        Wed Feb 20 19:36:29 2019 (5C6E1CBD)\n    CheckSum:         0054FFBE\n    ImageSize:        005DC000\n    File version:     6.1.7601.24384\n    Product version:  6.1.7601.24384\n    File flags:       0 (Mask 3F)\n    File OS:          40004 NT Win32\n    File type:        1.0 App\n    File date:        00000000.00000000\n    Translations:     0409.04b0\n    Information from resource tables:\n        CompanyName:      Microsoft Corporation\n        ProductName:      Microsoft® Windows® Operating System\n        InternalName:     ntkrnlmp.exe\n        OriginalFilename: ntkrnlmp.exe\n        ProductVersion:   6.1.7601.24384\n        FileVersion:      6.1.7601.24384 (win7sp1_ldr_escrow.190220-1800)\n        FileDescription:  NT Kernel & System\n        LegalCopyright:   © Microsoft Corporation. All rights reserved.\nfffff800`17de8000 fffff800`17e30000   hal        (deferred)             \n    Mapped memory image file: C:\\Symbols\\hal.dll\\5C6E23DA48000\\hal.dll\n    Image path: hal.dll\n    Image name: hal.dll\n    Browse all global symbols  functions  data  Symbol Reload\n    Timestamp:        Wed Feb 20 20:06:50 2019 (5C6E23DA)\n    CheckSum:         00049E24\n    ImageSize:        00048000\n    File version:     6.1.7601.24384\n    Product version:  6.1.7601.24384\n    File flags:       0 (Mask 3F)\n    File OS:          40004 NT Win32\n    File type:        2.0 Dll\n    File date:        00000000.00000000\n    Translations:     0409.04b0\n    Information from resource tables:\n        CompanyName:      Microsoft Corporation\n        ProductName:      Microsoft® Windows® Operating System\n        InternalName:     hal.dll\n        OriginalFilename: hal.dll\n        ProductVersion:   6.1.7601.24384\n        FileVersion:      6.1.7601.24384 (win7sp1_ldr_escrow.190220-1800)\n        FileDescription:  Hardware Abstraction Layer DLL\n        LegalCopyright:   © Microsoft Corporation. All rights reserved.\nfffff880`0141b000 fffff880`015c2000   Ntfs       (deferred)             \n    Mapped memory image file: C:\\Symbols\\Ntfs.sys\\593AB68D1a7000\\Ntfs.sys\n    Image path: \\SystemRoot\\System32\\Drivers\\Ntfs.sys\n    Image name: Ntfs.sys\n    Browse all global symbols  functions  data  Symbol Reload\n    Timestamp:        Fri Jun  9 07:54:05 2017 (593AB68D)\n    CheckSum:         001A67A4\n    ImageSize:        001A7000\n    File version:     6.1.7601.23839\n    Product version:  6.1.7601.23839\n    File flags:       0 (Mask 3F)\n    File OS:          40004 NT Win32\n    File type:        3.7 Driver\n    File date:        00000000.00000000\n    Translations:     0409.04b0\n    Information from resource tables:\n        CompanyName:      Microsoft Corporation\n        ProductName:      Microsoft® Windows® Operating System\n        InternalName:     ntfs.sys\n        OriginalFilename: ntfs.sys\n        ProductVersion:   6.1.7601.23839\n        FileVersion:      6.1.7601.23839 (win7sp1_ldr.170609-0600)\n        FileDescription:  NT File System Driver\n        LegalCopyright:   © Microsoft Corporation. All rights reserved.\nfffff880`0329c000 fffff880`032b0000   termdd     (pdb symbols)          C:\\Symbols\\termdd.pdb\\F0AB64EA94314CFDB4173FF70114F37E1\\termdd.pdb\n    Loaded symbol image file: termdd.sys\n    Mapped memory image file: C:\\Symbols\\termdd.sys\\4CE7AB0C14000\\termdd.sys\n    Image path: \\SystemRoot\\system32\\DRIVERS\\termdd.sys\n    Image name: termdd.sys\n    Browse all global symbols  functions  data  Symbol Reload\n    Timestamp:        Sat Nov 20 03:03:40 2010 (4CE7AB0C)\n    CheckSum:         00019E15\n    ImageSize:        00014000\n    File version:     6.1.7601.17514\n    Product version:  6.1.7601.17514\n    File flags:       0 (Mask 3F)\n    File OS:          40004 NT Win32\n    File type:        3.7 Driver\n    File date:        00000000.00000000\n    Translations:     0409.04b0\n    Information from resource tables:\n        CompanyName:      Microsoft Corporation\n        ProductName:      Microsoft® Windows® Operating System\n        InternalName:     termdd.sys\n        OriginalFilename: termdd.sys\n        ProductVersion:   6.1.7601.17514\n        FileVersion:      6.1.7601.17514 (win7sp1_rtm.101119-1850)\n        FileDescription:  Remote Desktop Server Driver\n        LegalCopyright:   © Microsoft Corporation. All rights reserved.\nfffff880`05c00000 fffff880`05c3a000   RDPWD      (pdb symbols)          C:\\Symbols\\RDPWD.pdb\\947CD70EFF9C4971B55062019CABDEC71\\RDPWD.pdb\n    Loaded symbol image file: RDPWD.SYS\n    Mapped memory image file: C:\\Symbols\\RDPWD.SYS\\53C725313a000\\RDPWD.SYS\n    Image path: \\SystemRoot\\System32\\Drivers\\RDPWD.SYS\n    Image name: RDPWD.SYS\n    Browse all global symbols  functions  data  Symbol Reload\n    Timestamp:        Wed Jul 16 18:21:53 2014 (53C72531)\n    CheckSum:         00041FA5\n    ImageSize:        0003A000\n    File version:     6.1.7601.18540\n    Product version:  6.1.7601.18540\n    File flags:       0 (Mask 3F)\n    File OS:          40004 NT Win32\n    File type:        3.7 Driver\n    File date:        00000000.00000000\n    Translations:     0409.04b0\n    Information from resource tables:\n        CompanyName:      Microsoft Corporation\n        ProductName:      Microsoft® Windows® Operating System\n        InternalName:     RDPWD.sys\n        OriginalFilename: RDPWD.sys\n        ProductVersion:   6.1.7601.18540\n        FileVersion:      6.1.7601.18540 (win7sp1_gdr.140716-1508)\n        FileDescription:  RDP Terminal Stack Driver\n        LegalCopyright:   © Microsoft Corporation. All rights reserved.\nfffff880`05dc7000 fffff880`05dd6000   tssecsrv   (pdb symbols)          C:\\Symbols\\tssecsrv.pdb\\5D526F71905A4CC9890286583BDB27301\\tssecsrv.pdb\n    Loaded symbol image file: tssecsrv.sys\n    Mapped memory image file: C:\\Symbols\\tssecsrv.sys\\55C2429Cf000\\tssecsrv.sys\n    Image path: \\SystemRoot\\System32\\DRIVERS\\tssecsrv.sys\n    Image name: tssecsrv.sys\n    Browse all global symbols  functions  data  Symbol Reload\n    Timestamp:        Wed Aug  5 10:06:36 2015 (55C2429C)\n    CheckSum:         0001938B\n    ImageSize:        0000F000\n    File version:     6.1.7601.18951\n    Product version:  6.1.7601.18951\n    File flags:       0 (Mask 3F)\n    File OS:          40004 NT Win32\n    File type:        3.7 Driver\n    File date:        00000000.00000000\n    Translations:     0409.04b0\n    Information from resource tables:\n        CompanyName:      Microsoft Corporation\n        ProductName:      Microsoft® Windows® Operating System\n        InternalName:     tssecsrv.sys\n        OriginalFilename: tssecsrv.sys\n        ProductVersion:   6.1.7601.18951\n        FileVersion:      6.1.7601.18951 (win7sp1_gdr.150805-0600)\n        FileDescription:  TS Security Filter Driver\n        LegalCopyright:   © Microsoft Corporation. All rights reserved.\nfffff880`06c00000 fffff880`06c0b000   tdtcp      (pdb symbols)          C:\\Symbols\\tdtcp.pdb\\F589F84CAD8B442E9477D33DEC6A24B61\\tdtcp.pdb\n    Loaded symbol image file: tdtcp.sys\n    Mapped memory image file: C:\\Symbols\\tdtcp.sys\\4F3DDE3Cb000\\tdtcp.sys\n    Image path: \\SystemRoot\\system32\\drivers\\tdtcp.sys\n    Image name: tdtcp.sys\n    Browse all global symbols  functions  data  Symbol Reload\n    Timestamp:        Thu Feb 16 20:57:32 2012 (4F3DDE3C)\n    CheckSum:         0000C8F7\n    ImageSize:        0000B000\n    File version:     6.1.7601.17779\n    Product version:  6.1.7601.17779\n    File flags:       0 (Mask 3F)\n    File OS:          40004 NT Win32\n    File type:        3.7 Driver\n    File date:        00000000.00000000\n    Translations:     0409.04b0\n    Information from resource tables:\n        CompanyName:      Microsoft Corporation\n        ProductName:      Microsoft® Windows® Operating System\n        InternalName:     tdtcp.sys\n        OriginalFilename: tdtcp.sys\n        ProductVersion:   6.1.7601.17779\n        FileVersion:      6.1.7601.17779 (win7sp1_gdr.120216-1503)\n        FileDescription:  TCP Transport Driver\n        LegalCopyright:   © Microsoft Corporation. All rights reserved.\n",
+      "STEP_11_irql": "Debugger saved IRQL for processor 0x3 -- 2 (DISPATCH_LEVEL)\n",
+      "STEP_15_r": "rax=fffff8800d158520 rbx=0000000000000001 rcx=000000000000000a\nrdx=0000000000000054 rsi=fffff88001ede180 rdi=fffffa8022be9170\nrip=fffff8001789fba0 rsp=fffff8800d158418 rbp=fffff8800d1585e0\n r8=0000000000000002  r9=0000000000000000 r10=fffff80017877c00\nr11=fffff6fb7da00000 r12=fffffa8022ee94d0 r13=0000000022be8d80\nr14=0000000000000000 r15=0000000000000000\niopl=0         nv up ei ng nz na pe nc\ncs=0010  ss=0018  ds=002b  es=002b  fs=0053  gs=002b             efl=00000282\nnt!KeBugCheckEx:\nfffff800`1789fba0 48894c2408      mov     qword ptr [rsp+8],rcx ss:0018:fffff880`0d158420=000000000000000a\n"
+    }
+  },
+  "signal": {
+    "schema": "windbg_crash_signal_v1",
+    "execution": {
+      "timedOut": false,
+      "exitCode": 0
+    },
+    "target": {
+      "os_version": "Windows 7 Kernel Version 7601",
+      "processor_count": 8,
+      "arch": "x64",
+      "product": "Server, suite: TerminalServer",
+      "build_string": "7601.24384.amd64fre.win7sp1_ldr_escrow.190220-1800",
+      "session_time": "Thu Jan  1 12:00:00.000 2026 (UTC + 0:00)",
+      "system_uptime": "1 days 2:03:04.057"
+    },
+    "bugcheck": {
+      "name": "IRQL_NOT_LESS_OR_EQUAL",
+      "code": "0xA",
+      "description": "An attempt was made to access a pageable (or completely invalid) address at an\ninterrupt request level (IRQL) that is too high.  This is usually\ncaused by drivers using improper addresses.\nIf a kernel debugger is available get the stack backtrace.",
+      "parameters": [
+        "54",
+        "2",
+        "0",
+        "fffff80017877c00"
+      ],
+      "keyValues": {
+        "Analysis.Version.Ext": "1.2506.23.1",
+        "Bugcheck.Code.LegacyAPI": "0xa",
+        "Failure.Bucket": "0xA_termdd!IcaChannelInputInternal",
+        "Failure.Exception.IP.Address": "0xfffff80017877c00",
+        "Failure.Exception.IP.Module": "nt",
+        "Failure.Exception.IP.Offset": "0x6bc00",
+        "Failure.Hash": "{865a3bbc-3159-4dee-31c9-d517d040e2af}",
+        "WER.System.BIOSRevision": "5.6.0.0"
+      }
+    },
+    "crash": {
+      "failureBucketId": "0xA_termdd!IcaChannelInputInternal",
+      "failureHash": "{865a3bbc-3159-4dee-31c9-d517d040e2af}",
+      "symbolName": "termdd!IcaChannelInputInternal+137",
+      "moduleName": "termdd",
+      "imageName": "termdd.sys",
+      "imageVersion": "6.1.7601.17514",
+      "processName": "Example App.exe",
+      "faultingThread": "fffffa8029ed9590",
+      "readAddress": "0000000000000054",
+      "stackCommand": ".process /r /p 0xfffffa801bad8b00; .thread 0xfffffa8029ed9590 ; kb",
+      "followup": "MachineOwner"
+    },
+    "stackFrames": [
+      {
+        "frame": "00",
+        "sp": "fffff880`0d158418",
+        "ret_addr": "fffff800`178adf69",
+        "symbol": "nt!KeBugCheckEx"
+      },
+      {
+        "frame": "01",
+        "sp": "fffff880`0d158420",
+        "ret_addr": "fffff800`178abd88",
+        "symbol": "nt!KiBugCheckDispatch+0x69"
+      },
+      {
+        "frame": "02",
+        "sp": "fffff880`0d158560",
+        "ret_addr": "fffff800`17877c00",
+        "symbol": "nt!KiPageFault+0x448 (TrapFrame @ fffff880`0d158560)"
+      },
+      {
+        "frame": "03",
+        "sp": "fffff880`0d1586f0",
+        "ret_addr": "fffff800`178cd091",
+        "symbol": "nt!IoBoostThreadIoPriority+0x210"
+      },
+      {
+        "frame": "04",
+        "sp": "fffff880`0d1588a0",
+        "ret_addr": "fffff800`17834371",
+        "symbol": "nt! ?? ::FNODOBFM::`string'+0x1ab11"
+      },
+      {
+        "frame": "05",
+        "sp": "fffff880`0d1588e0",
+        "ret_addr": "fffff800`1783461f",
+        "symbol": "nt!ExpWaitForResource+0x8d"
+      },
+      {
+        "frame": "06",
+        "sp": "fffff880`0d158950",
+        "ret_addr": "fffff800`178344ab",
+        "symbol": "nt!ExAcquireResourceExclusiveLite+0x14f"
+      },
+      {
+        "frame": "07",
+        "sp": "fffff880`0d1589c0",
+        "ret_addr": "fffff880`0329ef4b",
+        "symbol": "nt!ExEnterCriticalRegionAndAcquireResourceExclusive+0x1b"
+      },
+      {
+        "frame": "08",
+        "sp": "fffff880`0d1589f0",
+        "ret_addr": "fffff880`0329ee01",
+        "symbol": "termdd!IcaChannelInputInternal+0x137"
+      },
+      {
+        "frame": "09",
+        "symbol": "termdd!IcaLockChannel+0x1f",
+        "inline": true
+      },
+      {
+        "frame": "0a",
+        "sp": "fffff880`0d158ad0",
+        "ret_addr": "fffff880`05c2825e",
+        "symbol": "termdd!IcaChannelInput+0xdd"
+      },
+      {
+        "frame": "0b",
+        "sp": "fffff880`0d158b10",
+        "ret_addr": "fffff880`05c273fc",
+        "symbol": "RDPWD!HandleDisconnectProviderUlt+0xe2"
+      },
+      {
+        "frame": "0c",
+        "sp": "fffff880`0d158ba0",
+        "ret_addr": "fffff880`05c26fe4",
+        "symbol": "RDPWD!RecognizeMCSFrame+0x50"
+      }
+    ],
+    "registers": {
+      "rip": "fffff8001789fba0",
+      "rsp": "fffff8800d158418",
+      "rbp": "fffff8800d1585e0",
+      "rcx": "000000000000000a",
+      "rdx": "0000000000000054",
+      "r8": "0000000000000002",
+      "r9": "0000000000000000",
+      "r10": "fffff80017877c00"
+    },
+    "notableModules": [
+      {
+        "name": "nt",
+        "status": "pdb symbols",
+        "pdb_path": "C:\\Symbols\\ntkrnlmp.pdb\\ECE191A20CFF4465AE46DF96C22638451\\ntkrnlmp.pdb",
+        "source": "ModLoad+lm",
+        "details": {
+          "imagePath": "ntkrnlmp.exe",
+          "imageName": "ntkrnlmp.exe",
+          "timestamp": "Wed Feb 20 19:36:29 2019 (5C6E1CBD)",
+          "fileVersion": "6.1.7601.24384",
+          "productVersion": "6.1.7601.24384",
+          "companyname": "Microsoft Corporation",
+          "productname": "Microsoft® Windows® Operating System",
+          "filedescription": "NT Kernel & System"
+        }
+      },
+      {
+        "name": "termdd",
+        "status": "pdb symbols",
+        "pdb_path": "C:\\Symbols\\termdd.pdb\\F0AB64EA94314CFDB4173FF70114F37E1\\termdd.pdb",
+        "source": "lm",
+        "details": {
+          "imagePath": "\\SystemRoot\\system32\\DRIVERS\\termdd.sys",
+          "imageName": "termdd.sys",
+          "timestamp": "Sat Nov 20 03:03:40 2010 (4CE7AB0C)",
+          "fileVersion": "6.1.7601.17514",
+          "productVersion": "6.1.7601.17514",
+          "companyname": "Microsoft Corporation",
+          "productname": "Microsoft® Windows® Operating System",
+          "filedescription": "Remote Desktop Server Driver"
+        }
+      },
+      {
+        "name": "RDPWD",
+        "status": "pdb symbols",
+        "pdb_path": "C:\\Symbols\\RDPWD.pdb\\947CD70EFF9C4971B55062019CABDEC71\\RDPWD.pdb",
+        "source": "lm",
+        "details": {
+          "imagePath": "\\SystemRoot\\System32\\Drivers\\RDPWD.SYS",
+          "imageName": "RDPWD.SYS",
+          "timestamp": "Wed Jul 16 18:21:53 2014 (53C72531)",
+          "fileVersion": "6.1.7601.18540",
+          "productVersion": "6.1.7601.18540",
+          "companyname": "Microsoft Corporation",
+          "productname": "Microsoft® Windows® Operating System",
+          "filedescription": "RDP Terminal Stack Driver"
+        }
+      }
+    ],
+    "debuggerWarnings": [
+      "STEP_05_analyze_v: READ_ADDRESS: fffff80017aa9300: Unable to get MiVisibleState",
+      "STEP_05_analyze_v: GetUlongPtrFromAddress: unable to read from fffff80017aa9300",
+      "STEP_05_analyze_v: GetUlongPtrFromAddress: unable to read from fffff80017aa92f0",
+      "STEP_05_analyze_v: GetUlongPtrFromAddress: unable to read from fffff80017aa94a8",
+      "STEP_07_thread: Unable to read nt!_IRP @ fffffa8072da31e0",
+      "STEP_07_thread: GetUlongFromAddress: unable to read from fffff800179ebc20",
+      "STEP_07_thread: fffff78000000000: Unable to get shared data",
+      "STEP_07_thread: ReadMemory error: Cannot get nt!KeMaximumIncrement value."
+    ],
+    "sectionExcerpts": {
+      "target": "Windows 7 Kernel Version 7601 (Service Pack 1) MP (8 procs) Free x64\nProduct: Server, suite: TerminalServer\nEdition build lab: 7601.24384.amd64fre.win7sp1_ldr_escrow.190220-1800\nKernel base = 0xfffff800`1780c000 PsLoadedModuleList = 0xfffff800`17a45c90\nDebug session time: Thu Jan  1 12:00:00.000 2026 (UTC + 0:00)\nSystem Uptime: 1 days 2:03:04.057",
+      "bugcheck": "Bugcheck code 0000000A\nArguments 00000000`00000054 00000000`00000002 00000000`00000000 fffff800`17877c00",
+      "thread": "THREAD fffffa8029ed9590  Cid 0e14.743a4  Teb: 000007ffffdc0000 Win32Thread: 0000000000000000 RUNNING on processor 3\nIRP List:\n    Unable to read nt!_IRP @ fffffa8072da31e0\nNot impersonating\nGetUlongFromAddress: unable to read from fffff800179ebc20\nOwning Process            fffffa801bad8b00       Image:         Example App.exe\nAttached Process          N/A            Image:         N/A\nfffff78000000000: Unable to get shared data\nWait Start TickCount      82794408     \nContext Switch Count      31615          IdealProcessor: 0             \nReadMemory error: Cannot get nt!KeMaximumIncrement value.\nUserTime                  00:00:00.000\nKernelTime                00:00:00.000\nWin32 Start Address 0x000007fedee82f50\nStack Init fffff8800d159c70 Current fffff8800d158b30\nBase fffff8800d15a000 Limit fffff8800d154000 Call 0000000000000000\nPriority 9  BasePriority 8  IoPriority 2  PagePriority 5\nChild-SP          RetAddr               : Args to Child                                                           : Call Site\nfffff880`0d158418 fffff800`178adf69     : 00000000`0000000a 00000000`00000054 00000000`00000002 00000000`00000000 : nt!KeBugCheckEx\nfffff880`0d158420 fffff800`178abd88     : 0000\n[... truncated ...]",
+      "irql": "Debugger saved IRQL for processor 0x3 -- 2 (DISPATCH_LEVEL)"
+    },
+    "rawStdoutOmitted": true
+  }
+}

@@ -4,12 +4,13 @@ import fs from 'node:fs/promises';
 import { transform } from 'rolldown/experimental';
 import { describeBugcheck, BUGCHECK_MEANINGS } from '../server/bugcheckKnowledge.js';
 
-async function loadBugCheckCodes() {
-  const url = new URL('../utils/bugCheckCodes.ts', import.meta.url);
-  const source = await fs.readFile(url, 'utf8');
-  const { code } = await transform('bugCheckCodes.ts', source);
+// Both are leaf modules (no imports), so a single-file transform loads them.
+async function loadLeaf(name) {
+  const source = await fs.readFile(new URL(`../utils/${name}`, import.meta.url), 'utf8');
+  const { code } = await transform(name, source);
   return import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`);
 }
+const loadBugCheckCodes = () => loadLeaf('bugCheckCodes.ts');
 
 test('every BUGCHECK_MEANINGS key is a known bug check code (issue #371)', async () => {
   const { BUG_CHECK_CODES } = await loadBugCheckCodes();
@@ -57,6 +58,22 @@ test('fixed descriptions match their bug check names (issue #371)', async () => 
   for (const [code, patterns] of Object.entries(MUST_NOT)) {
     const description = describeBugcheck(code, BUG_CHECK_CODES[Number(code)]);
     for (const pattern of patterns) assert.doesNotMatch(description, pattern, `${code}: ${description}`);
+  }
+});
+
+test('every forced crash is described as forced, never as a driver or power fault (#439)', async () => {
+  const { BUG_CHECK_CODES } = await loadBugCheckCodes();
+  const { FORCED_CRASH_CODES } = await loadLeaf('forcedCrash.ts');
+  assert.ok(FORCED_CRASH_CODES.size >= 5);
+  for (const number of FORCED_CRASH_CODES) {
+    const code = `0x${number.toString(16).toUpperCase()}`;
+    const description = describeBugcheck(code, BUG_CHECK_CODES[number]);
+    assert.match(description ?? '', /power button|hotkey/i, `${code}: ${description}`);
+    assert.match(description, /records that action, not/i, `${code}: ${description}`);
+    assert.doesNotMatch(description, /driver|suspect|power transition/i, `${code}: ${description}`);
+    // The live-dump forms are captured while the system keeps running.
+    const live = /LIVE_DUMP$/.test(BUG_CHECK_CODES[number]);
+    assert.equal(/^Live dump: .*kept running/.test(description), live, `${code}: ${description}`);
   }
 });
 

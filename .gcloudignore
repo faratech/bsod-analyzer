@@ -19,3 +19,5 @@ cache-zstd-dictionary*
 *~
 .DS_Store
 private/
+# Git submodule, not needed by the build
+windbg-server/

@@ -9,7 +9,7 @@
 // Power Button" (0x11C8, the live-dump form). Leaf module: imports nothing, so
 // any parser or service may use it.
 
-const FORCED_CRASH_CODES = new Set([0xE2, 0x1C8, 0x11C8, 0x21C8, 0xDEADDEAD]);
+export const FORCED_CRASH_CODES: ReadonlySet<number> = new Set([0xE2, 0x1C8, 0x11C8, 0x21C8, 0xDEADDEAD]);
 
 export function isForcedCrash(code: number): boolean {
     return FORCED_CRASH_CODES.has(code >>> 0);

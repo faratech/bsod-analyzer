@@ -1,0 +1,327 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "windbg_crash_signal_v1",
+  "description": "The crash facts the API puts in result.ai_signal. A field without a value is left out; it is never null or empty.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "enum": [
+        "windbg_crash_signal_v1"
+      ]
+    },
+    "execution": {
+      "type": "object",
+      "properties": {
+        "timedOut": {
+          "type": "boolean"
+        },
+        "exitCode": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "timedOut",
+        "exitCode"
+      ],
+      "additionalProperties": false
+    },
+    "target": {
+      "type": "object",
+      "description": "Operating system and time of the dump, from vertarget.",
+      "properties": {
+        "os_version": {
+          "type": "string"
+        },
+        "processor_count": {
+          "type": "integer"
+        },
+        "arch": {
+          "type": "string",
+          "description": "x64, x86, ARM64 or ARM"
+        },
+        "product": {
+          "type": "string"
+        },
+        "build_string": {
+          "type": "string"
+        },
+        "session_time": {
+          "type": "string"
+        },
+        "system_uptime": {
+          "type": "string"
+        },
+        "process_uptime": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "bugcheck": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^0x[0-9A-F]+$"
+        },
+        "description": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "Hex without 0x"
+          },
+          "maxItems": 4
+        },
+        "keyValues": {
+          "type": "object",
+          "description": "Selected KEY_VALUES_STRING entries of !analyze -v. Also present for user dumps.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "crash": {
+      "type": "object",
+      "properties": {
+        "failureBucketId": {
+          "type": "string"
+        },
+        "failureHash": {
+          "type": "string"
+        },
+        "symbolName": {
+          "type": "string"
+        },
+        "moduleName": {
+          "type": "string"
+        },
+        "imageName": {
+          "type": "string"
+        },
+        "imageVersion": {
+          "type": "string"
+        },
+        "processName": {
+          "type": "string"
+        },
+        "faultingThread": {
+          "type": "string"
+        },
+        "readAddress": {
+          "type": "string",
+          "description": "Only an address. Left out if the debugger could not name one."
+        },
+        "writeAddress": {
+          "type": "string",
+          "description": "Only an address. Left out if the debugger could not name one."
+        },
+        "stackCommand": {
+          "type": "string"
+        },
+        "followup": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "blackboxes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 16
+    },
+    "process": {
+      "type": "object"
+    },
+    "stackFrames": {
+      "type": "array",
+      "description": "The crash stack, innermost frame first: the one !analyze -v found, or what the stack command printed if that has the same top frame or !analyze found none.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string"
+          },
+          "sp": {
+            "type": "string"
+          },
+          "ret_addr": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "inline": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 16
+    },
+    "registers": {
+      "type": "object",
+      "properties": {
+        "rip": {
+          "type": "string"
+        },
+        "rsp": {
+          "type": "string"
+        },
+        "rbp": {
+          "type": "string"
+        },
+        "rcx": {
+          "type": "string"
+        },
+        "rdx": {
+          "type": "string"
+        },
+        "r8": {
+          "type": "string"
+        },
+        "r9": {
+          "type": "string"
+        },
+        "r10": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "threads": {
+      "type": "array",
+      "description": "User dumps only. The crashing thread comes first when it is known.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer"
+          },
+          "pid": {
+            "type": "string"
+          },
+          "tid": {
+            "type": "string"
+          },
+          "suspend_count": {
+            "type": "integer"
+          },
+          "teb": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "is_current": {
+            "type": "boolean"
+          },
+          "is_exception_thread": {
+            "type": "boolean"
+          },
+          "stack_frames": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "frame": {
+                  "type": "string"
+                },
+                "sp": {
+                  "type": "string"
+                },
+                "ret_addr": {
+                  "type": "string"
+                },
+                "symbol": {
+                  "type": "string"
+                },
+                "inline": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            },
+            "maxItems": 16
+          }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 8
+    },
+    "notableModules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "pdb_path": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "details": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 30
+    },
+    "debuggerWarnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 25
+    },
+    "sectionExcerpts": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "bugcheck": {
+          "type": "string"
+        },
+        "thread": {
+          "type": "string"
+        },
+        "irql": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rawStdoutOmitted": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schema",
+    "execution"
+  ],
+  "additionalProperties": false
+}

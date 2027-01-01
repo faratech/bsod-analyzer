@@ -36,7 +36,7 @@ const Privacy: React.FC = () => (
         <h2>What we receive</h2>
         <ul>
           <li>The dump file you upload (or the dumps inside an archive you upload), with its file name, size and a hash of its contents.</li>
-          <li>The analysis output WinDBG produces from it. Crash dumps and their analysis can contain details about your PC: Windows version and build, installed drivers and their versions, hardware details, running process names, and file paths, which may include your Windows user folder name.</li>
+          <li>The analysis output WinDBG produces from it. Crash dumps and their analysis can contain details about your PC: Windows version and build, installed drivers and their versions, the computer&apos;s manufacturer, model and BIOS version, the processor name and other hardware details, running process names, and file paths, which may include your Windows user folder name.</li>
           <li>The report our AI writes from that analysis.</li>
           <li>Standard request data such as your IP address, used for security, rate limiting and abuse prevention.</li>
         </ul>

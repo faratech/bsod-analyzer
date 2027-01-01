@@ -1,0 +1,275 @@
+{
+  "description": "A 32-bit user-mode dump with 18 threads whose crashing thread is number 16: it comes first and its frames are the crash stack.",
+  "input": {
+    "exit_code": 0,
+    "timed_out": false,
+    "sections": {
+      "STEP_01_vertarget": "Windows 8 Version 9200 MP (6 procs) Free x86 compatible\nProduct: Server, suite: TerminalServer DataCenter SingleUserTS\nEdition build lab: kernel32.dll version: 10.0.26100.1591 (WinBuild.160101.0800)\nDebug session time: Thu Jan  1 12:00:00.000 2026 (UTC + 0:00)\nSystem Uptime: not available\nProcess Uptime: 0 days 0:00:01.000\n  Kernel time: 0 days 0:00:00.000\n  User time: 0 days 0:00:00.000\n",
+      "STEP_02_analyze_v": "*******************************************************************************\n*                                                                             *\n*                        Exception Analysis                                   *\n*                                                                             *\n*******************************************************************************\n\n\nKEY_VALUES_STRING: 1\n\n    Key  : AV.Type\n    Value: Execute\n\n    Key  : Analysis.Version.Ext\n    Value: 1.2506.23.1\n\n    Key  : Failure.Bucket\n    Value: SOFTWARE_NX_FAULT_INVALID_POINTER_EXECUTE_c0000005_ExampleApp.exe!Unknown\n\n    Key  : Failure.Exception.Code\n    Value: 0xc0000005\n\n    Key  : Failure.Exception.IP.Address\n    Value: 0x2a9195c\n\n    Key  : Failure.Hash\n    Value: {00000000-1111-2222-3333-444444444444}\n\n    Key  : Failure.ProblemClass.Primary\n    Value: SOFTWARE_NX_FAULT\n\n\nFILE_IN_CAB:  ExampleApp.dmp\n\nAPPLICATION_VERIFIER_FLAGS:  0\n\nCONTEXT:  (.ecxr)\n.ecxr\neax=02a99fe8 ebx=02a99fe8 ecx=00000000 edx=00000000 esi=02a99fe8 edi=004e734b\neip=02a9195c esp=03acff38 ebp=03acff6c iopl=0         nv up ei pl zr na pe nc\ncs=0023  ss=002b  ds=002b  es=002b  fs=0053  gs=002b             efl=00010246\n02a9195c b85819a902      mov     eax,2A91958h\n.cxr\nResetting default scope\n\nEXCEPTION_RECORD:  (.exr -1)\n.exr -1\nExceptionAddress: 02a9195c\n   ExceptionCode: c0000005 (Access violation)\n  ExceptionFlags: 00000000\nNumberParameters: 2\n   Parameter[0]: 00000008\n   Parameter[1]: 02a9195c\nAttempt to execute non-executable address 02a9195c\n\nPROCESS_NAME:  ExampleApp.exe\n\nEXECUTE_ADDRESS: 2a9195c\n\nERROR_CODE: (NTSTATUS) 0xc0000005 - The instruction at 0x%p referenced memory at 0x%p. The memory could not be %s.\n\nEXCEPTION_CODE_STR:  c0000005\n\nEXCEPTION_PARAMETER1:  00000008\n\nEXCEPTION_PARAMETER2:  02a9195c\n\nIP_ON_HEAP:  02a9195c\nThe fault address in not in any loaded module, please check your build's rebase\nlog at <releasedir>\\bin\\build_logs\\timebuild\\ntrebase.log for module which may\ncontain the address if it were loaded.\n\nSTACK_TEXT:  \nWARNING: Frame IP not in any known module. Following frames may be wrong.\n03acff34 004e7325     02a91958 ff719e25 004e734b 0x2a9195c\n03acff6c 004e73ca     004e734b 759e5d49 02a99fe8 ExampleApp+0xe7325\n03acff84 7736bd6b     02a99fe8 606a499b 00000000 ExampleApp+0xe73ca\n03acffdc 7736bcf1     ffffffff 773afbe9 00000000 ntdll!__RtlUserThreadStart+0x2b\n03acffec 00000000     004e734b 02a99fe8 00000000 ntdll!_RtlUserThreadStart+0x1b\n\n\nSYMBOL_NAME:  ExampleApp+e7325\n\nMODULE_NAME: ExampleApp\n\nIMAGE_NAME:  ExampleApp.exe\n\nSTACK_COMMAND: ~16s; .ecxr ; kb\n\nFAILURE_BUCKET_ID:  SOFTWARE_NX_FAULT_INVALID_POINTER_EXECUTE_c0000005_ExampleApp.exe!Unknown\n\nOSPLATFORM_TYPE:  x86\n\nOSNAME:  Windows 8\n\nFAILURE_ID_HASH:  {00000000-1111-2222-3333-444444444444}\n\nFollowup:     MachineOwner\n---------\n",
+      "STEP_03_k": "\n   0  Id: 3ac.814 Suspend: 0 Teb: 003a8000 Unfrozen\nChildEBP RetAddr      \n0019dc5c 761b6461     ntdll!NtAlpcConnectPortEx+0xc\n0019dd64 761b84ce     rpcrt4!LRPC_CASSOCIATION::AlpcConnect+0x1ee\n\n   1  Id: 3ac.5ec Suspend: 0 Teb: 003ac000 Unfrozen\nChildEBP RetAddr      \n00a5fdb0 77354e37     ntdll!NtWaitForWorkViaWorkerFactory+0xc\n00a5ff74 759e5d49     ntdll!TppWorkerThread+0x347\n\n   2  Id: 3ac.b40 Suspend: 0 Teb: 003b0000 Unfrozen\nChildEBP RetAddr      \n00b9fdb0 77354e37     ntdll!NtWaitForWorkViaWorkerFactory+0xc\n00b9ff74 759e5d49     ntdll!TppWorkerThread+0x347\n\n   3  Id: 3ac.1628 Suspend: 0 Teb: 003b4000 Unfrozen\nChildEBP RetAddr      \n00cdfdb0 77354e37     ntdll!NtWaitForWorkViaWorkerFactory+0xc\n00cdff74 759e5d49     ntdll!TppWorkerThread+0x347\n\n   4  Id: 3ac.1ea8 Suspend: 0 Teb: 003b8000 Unfrozen\nChildEBP RetAddr      \n02c8ee68 75a30f92     ntdll!NtMapViewOfSection+0xc\n*** WARNING: Unable to verify timestamp for dbghelp.dll\n\n   5  Id: 3ac.f54 Suspend: 0 Teb: 003bc000 Unfrozen\nChildEBP RetAddr      \n02d8ee68 75a30f92     ntdll!NtMapViewOfSection+0xc\n02d8eeb0 033ed8b0     kernel32!Thread32Next+0x42\n\n   6  Id: 3ac.be8 Suspend: 0 Teb: 003c0000 Unfrozen\nChildEBP RetAddr      \n02e8ee68 75a30f92     ntdll!NtMapViewOfSection+0xc\n02e8eeb0 033ed8b0     kernel32!Thread32Next+0x42\n\n   7  Id: 3ac.1ff8 Suspend: 0 Teb: 003c4000 Unfrozen\nChildEBP RetAddr      \n02f8ee68 75a30f92     ntdll!NtMapViewOfSection+0xc\n02f8eeb0 033ed8b0     kernel32!Thread32Next+0x42\n\n   8  Id: 3ac.18c4 Suspend: 0 Teb: 003c8000 Unfrozen\nChildEBP RetAddr      \n0308ee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n0308eeb0 033ed8b0     kernel32!Thread32Next+0x7d\n\n   9  Id: 3ac.18b8 Suspend: 0 Teb: 003cc000 Unfrozen\nChildEBP RetAddr      \n0318ee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n0318eeb0 033ed8b0     kernel32!Thread32Next+0x7d\n\n  10  Id: 3ac.1850 Suspend: 0 Teb: 003d0000 Unfrozen\nChildEBP RetAddr      \n0328ee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n0328eeb0 033ed8b0     kernel32!Thread32Next+0x7d\n\n  11  Id: 3ac.1ce4 Suspend: 0 Teb: 003d4000 Unfrozen\nChildEBP RetAddr      \n0338ee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n0338eeb0 033ed8b0     kernel32!Thread32Next+0x7d\n\n  12  Id: 3ac.1b54 Suspend: 0 Teb: 003d8000 Unfrozen\nChildEBP RetAddr      \n035cee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n035ceeb0 033ed8b0     kernel32!Thread32Next+0x7d\n\n  13  Id: 3ac.4a4 Suspend: 0 Teb: 003dc000 Unfrozen\nChildEBP RetAddr      \n0370ee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n0370eeb0 033ed8b0     kernel32!Thread32Next+0x7d\n\n  14  Id: 3ac.12ac Suspend: 0 Teb: 003e0000 Unfrozen\nChildEBP RetAddr      \n0384ee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n0384eeb0 033ed8b0     kernel32!Thread32Next+0x7d\n\n  15  Id: 3ac.18ac Suspend: 0 Teb: 003e4000 Unfrozen\nChildEBP RetAddr      \n0398eeb0 033ed8b0     kernel32!Thread32Next+0x4c\nWARNING: Stack unwind information not available. Following frames may be wrong.\n\n# 16  Id: 3ac.18a8 Suspend: 0 Teb: 003e8000 Unfrozen\nChildEBP RetAddr      \n03acebd8 759e73ac     ntdll!NtGetContextThread+0xc\n03aceeb0 77390f73     kernel32!GetLongPathNameW+0x3ac\n03aceeec 7733e119     ntdll!RtlpAllocateNTHeapInternal+0xfc\n03acef20 033ee0fa     ntdll!RtlAllocateHeap+0xa9\nWARNING: Stack unwind information not available. Following frames may be wrong.\n03acef38 033e7c29     dbghelp+0x5e0fa\n03acef48 033e9e61     dbghelp+0x57c29\n\n  17  Id: 3ac.1610 Suspend: 0 Teb: 003ec000 Unfrozen\nChildEBP RetAddr      \n03c0ee88 75a30fcd     ntdll!NtUnmapViewOfSection+0xc\n03c0eeb0 033ed8b0     kernel32!Thread32Next+0x7d\n",
+      "STEP_12_r": "eax=00000000 ebx=000002ec ecx=00000000 edx=00000000 esi=00000000 edi=033e78b0\neip=773793cc esp=03acebcc ebp=03acebd8 iopl=0         nv up ei pl nz na pe nc\ncs=0023  ss=002b  ds=002b  es=002b  fs=0053  gs=002b             efl=00000206\nntdll!NtGetContextThread+0xc:\n773793cc c20800          ret     8\n",
+      "STEP_13_exr_1": "ExceptionAddress: 02a9195c\n   ExceptionCode: c0000005 (Access violation)\n  ExceptionFlags: 00000000\nNumberParameters: 2\n   Parameter[0]: 00000008\n   Parameter[1]: 02a9195c\nAttempt to execute non-executable address 02a9195c\n"
+    }
+  },
+  "signal": {
+    "schema": "windbg_crash_signal_v1",
+    "execution": {
+      "timedOut": false,
+      "exitCode": 0
+    },
+    "target": {
+      "os_version": "Windows 8 Version 9200",
+      "processor_count": 6,
+      "arch": "x86",
+      "product": "Server, suite: TerminalServer DataCenter SingleUserTS",
+      "build_string": "kernel32.dll version: 10.0.26100.1591 (WinBuild.160101.0800)",
+      "session_time": "Thu Jan  1 12:00:00.000 2026 (UTC + 0:00)",
+      "system_uptime": "not available",
+      "process_uptime": "0 days 0:00:01.000"
+    },
+    "bugcheck": {
+      "keyValues": {
+        "Analysis.Version.Ext": "1.2506.23.1",
+        "Failure.Bucket": "SOFTWARE_NX_FAULT_INVALID_POINTER_EXECUTE_c0000005_ExampleApp.exe!Unknown",
+        "Failure.Exception.Code": "0xc0000005",
+        "Failure.Exception.IP.Address": "0x2a9195c",
+        "Failure.Hash": "{00000000-1111-2222-3333-444444444444}",
+        "Failure.ProblemClass.Primary": "SOFTWARE_NX_FAULT"
+      }
+    },
+    "crash": {
+      "failureBucketId": "SOFTWARE_NX_FAULT_INVALID_POINTER_EXECUTE_c0000005_ExampleApp.exe!Unknown",
+      "failureHash": "{00000000-1111-2222-3333-444444444444}",
+      "symbolName": "ExampleApp+e7325",
+      "moduleName": "ExampleApp",
+      "imageName": "ExampleApp.exe",
+      "processName": "ExampleApp.exe",
+      "stackCommand": "~16s; .ecxr ; kb",
+      "followup": "MachineOwner"
+    },
+    "stackFrames": [
+      {
+        "sp": "03acff34",
+        "ret_addr": "004e7325",
+        "symbol": "0x2a9195c"
+      },
+      {
+        "sp": "03acff6c",
+        "ret_addr": "004e73ca",
+        "symbol": "ExampleApp+0xe7325"
+      },
+      {
+        "sp": "03acff84",
+        "ret_addr": "7736bd6b",
+        "symbol": "ExampleApp+0xe73ca"
+      },
+      {
+        "sp": "03acffdc",
+        "ret_addr": "7736bcf1",
+        "symbol": "ntdll!__RtlUserThreadStart+0x2b"
+      },
+      {
+        "sp": "03acffec",
+        "ret_addr": "00000000",
+        "symbol": "ntdll!_RtlUserThreadStart+0x1b"
+      }
+    ],
+    "threads": [
+      {
+        "index": 16,
+        "pid": "3ac",
+        "tid": "18a8",
+        "suspend_count": 0,
+        "teb": "003e8000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "03acebd8",
+            "ret_addr": "759e73ac",
+            "symbol": "ntdll!NtGetContextThread+0xc"
+          },
+          {
+            "sp": "03aceeb0",
+            "ret_addr": "77390f73",
+            "symbol": "kernel32!GetLongPathNameW+0x3ac"
+          },
+          {
+            "sp": "03aceeec",
+            "ret_addr": "7733e119",
+            "symbol": "ntdll!RtlpAllocateNTHeapInternal+0xfc"
+          },
+          {
+            "sp": "03acef20",
+            "ret_addr": "033ee0fa",
+            "symbol": "ntdll!RtlAllocateHeap+0xa9"
+          },
+          {
+            "sp": "03acef38",
+            "ret_addr": "033e7c29",
+            "symbol": "dbghelp+0x5e0fa"
+          },
+          {
+            "sp": "03acef48",
+            "ret_addr": "033e9e61",
+            "symbol": "dbghelp+0x57c29"
+          }
+        ],
+        "is_exception_thread": true
+      },
+      {
+        "index": 0,
+        "pid": "3ac",
+        "tid": "814",
+        "suspend_count": 0,
+        "teb": "003a8000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "0019dc5c",
+            "ret_addr": "761b6461",
+            "symbol": "ntdll!NtAlpcConnectPortEx+0xc"
+          },
+          {
+            "sp": "0019dd64",
+            "ret_addr": "761b84ce",
+            "symbol": "rpcrt4!LRPC_CASSOCIATION::AlpcConnect+0x1ee"
+          }
+        ]
+      },
+      {
+        "index": 1,
+        "pid": "3ac",
+        "tid": "5ec",
+        "suspend_count": 0,
+        "teb": "003ac000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "00a5fdb0",
+            "ret_addr": "77354e37",
+            "symbol": "ntdll!NtWaitForWorkViaWorkerFactory+0xc"
+          },
+          {
+            "sp": "00a5ff74",
+            "ret_addr": "759e5d49",
+            "symbol": "ntdll!TppWorkerThread+0x347"
+          }
+        ]
+      },
+      {
+        "index": 2,
+        "pid": "3ac",
+        "tid": "b40",
+        "suspend_count": 0,
+        "teb": "003b0000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "00b9fdb0",
+            "ret_addr": "77354e37",
+            "symbol": "ntdll!NtWaitForWorkViaWorkerFactory+0xc"
+          },
+          {
+            "sp": "00b9ff74",
+            "ret_addr": "759e5d49",
+            "symbol": "ntdll!TppWorkerThread+0x347"
+          }
+        ]
+      },
+      {
+        "index": 3,
+        "pid": "3ac",
+        "tid": "1628",
+        "suspend_count": 0,
+        "teb": "003b4000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "00cdfdb0",
+            "ret_addr": "77354e37",
+            "symbol": "ntdll!NtWaitForWorkViaWorkerFactory+0xc"
+          },
+          {
+            "sp": "00cdff74",
+            "ret_addr": "759e5d49",
+            "symbol": "ntdll!TppWorkerThread+0x347"
+          }
+        ]
+      },
+      {
+        "index": 4,
+        "pid": "3ac",
+        "tid": "1ea8",
+        "suspend_count": 0,
+        "teb": "003b8000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "02c8ee68",
+            "ret_addr": "75a30f92",
+            "symbol": "ntdll!NtMapViewOfSection+0xc"
+          }
+        ]
+      },
+      {
+        "index": 5,
+        "pid": "3ac",
+        "tid": "f54",
+        "suspend_count": 0,
+        "teb": "003bc000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "02d8ee68",
+            "ret_addr": "75a30f92",
+            "symbol": "ntdll!NtMapViewOfSection+0xc"
+          },
+          {
+            "sp": "02d8eeb0",
+            "ret_addr": "033ed8b0",
+            "symbol": "kernel32!Thread32Next+0x42"
+          }
+        ]
+      },
+      {
+        "index": 6,
+        "pid": "3ac",
+        "tid": "be8",
+        "suspend_count": 0,
+        "teb": "003c0000",
+        "state": "Unfrozen",
+        "is_current": false,
+        "stack_frames": [
+          {
+            "sp": "02e8ee68",
+            "ret_addr": "75a30f92",
+            "symbol": "ntdll!NtMapViewOfSection+0xc"
+          },
+          {
+            "sp": "02e8eeb0",
+            "ret_addr": "033ed8b0",
+            "symbol": "kernel32!Thread32Next+0x42"
+          }
+        ]
+      }
+    ],
+    "debuggerWarnings": [
+      "WARNING: Frame IP not in any known module. Following frames may be wrong.",
+      "*** WARNING: Unable to verify timestamp for dbghelp.dll",
+      "WARNING: Stack unwind information not available. Following frames may be wrong.",
+      "STEP_02_analyze_v: ERROR_CODE: (NTSTATUS) 0xc0000005 - The instruction at 0x%p referenced memory at 0x%p. The memory could not be %s.",
+      "STEP_03_k: *** WARNING: Unable to verify timestamp for dbghelp.dll"
+    ],
+    "sectionExcerpts": {
+      "target": "Windows 8 Version 9200 MP (6 procs) Free x86 compatible\nProduct: Server, suite: TerminalServer DataCenter SingleUserTS\nEdition build lab: kernel32.dll version: 10.0.26100.1591 (WinBuild.160101.0800)\nDebug session time: Thu Jan  1 12:00:00.000 2026 (UTC + 0:00)\nSystem Uptime: not available\nProcess Uptime: 0 days 0:00:01.000\n  Kernel time: 0 days 0:00:00.000\n  User time: 0 days 0:00:00.000"
+    },
+    "rawStdoutOmitted": true
+  }
+}

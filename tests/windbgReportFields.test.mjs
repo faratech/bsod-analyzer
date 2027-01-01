@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { extractWinDbgAnalysisPackage } from '../shared/windbgApiClient.js';
 import {
   mapStructuredSignalToReport,
   mergeReportWithWinDbgFields,
@@ -244,4 +245,28 @@ test('a process name with spaces is kept whole', () => {
   const name = text => parseWinDbgOutput(text).systemInfo?.processName;
   assert.equal(name('PROCESS_NAME:  Rainbow Six.exe  \r\nMODULE_NAME: nt'), 'Rainbow Six.exe');
   assert.equal(name('PROCESS_NAME:\nMODULE_NAME: nt'), undefined, 'an empty name does not take the next line');
+});
+
+// !analyze -v produced nothing, so the stop code comes from .bugcheck, which
+// prints no name.
+test('a stop code without a name keeps the name the report has for it', () => {
+  const { structured } = extractWinDbgAnalysisPackage({
+    status: 'completed',
+    result: {
+      stdout: 'Bugcheck code 0000001A\nArguments 00000000`00041790 0 0 0',
+      sections: { STEP_02_bugcheck: 'Bugcheck code 0000001A\nArguments 00000000`00041790 0 0 0', STEP_03_analyze_v: '' }
+    }
+  });
+  const fields = mapStructuredSignalToReport(structured);
+  const merge = bugCheck => mergeReportWithWinDbgFields({ summary: 's', bugCheck }, fields).bugCheck;
+  const named = merge({ code: '0x0000001A', name: 'MEMORY_MANAGEMENT', parameters: [] });
+  assert.equal(named.name, 'MEMORY_MANAGEMENT');
+  assert.equal(named.code, fields.bugCheck.code);
+  assert.deepEqual(named.parameters, fields.bugCheck.parameters, 'WinDBG still decides the rest');
+  // A name for another stop code, or none, does not help.
+  assert.equal(merge({ code: '0xD1', name: 'DRIVER_IRQL_NOT_LESS_OR_EQUAL' }).name, 'UNKNOWN');
+  assert.equal(merge(undefined).name, 'UNKNOWN');
+  // A name WinDBG printed wins.
+  const printed = { bugCheck: { ...fields.bugCheck, name: 'MEMORY_MANAGEMENT' } };
+  assert.equal(mergeReportWithWinDbgFields({ bugCheck: { code: '0x1A', name: 'SOMETHING_ELSE' } }, printed).bugCheck.name, 'MEMORY_MANAGEMENT');
 });

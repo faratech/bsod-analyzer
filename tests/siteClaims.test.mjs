@@ -74,3 +74,8 @@ test('the About animation and Documentation state the real upload limit (issue #
   assert.match(docs, /MEMORY\.DMP is usually larger/);
   assert.match(docs, /C:\\Windows\\Minidump\\/);
 });
+
+test('the privacy page names the hardware details an analysis reads from a dump', () => {
+  const text = pageText('pages/Privacy.tsx');
+  assert.match(text, /details about your PC: [^.]*the computer's manufacturer, model and BIOS version, the processor name and other hardware details/);
+});

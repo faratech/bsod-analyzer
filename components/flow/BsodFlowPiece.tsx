@@ -45,7 +45,7 @@ export const FLOW_SCENES = [
     { name: 'Upload', dur: 10, desc: 'The dump is dropped into bsod.windowsforum.com and uploads' },
     { name: 'Handoff', dur: 9, desc: 'The browser hands the file to the WindowsForum server, which checks it' },
     { name: 'Debugging', dur: 16, desc: 'A real Windows debugger opens the dump with Microsoft symbols and finds the culprit' },
-    { name: 'Progress', dur: 7, desc: 'The browser polls for status every ten seconds while the analysis runs' },
+    { name: 'Progress', dur: 7, desc: 'The browser polls for status every few seconds while the analysis runs' },
     { name: 'AI', dur: 12, desc: 'An AI interpreter turns raw debugger output into a plain-English report' },
     { name: 'Report', dur: 9, desc: 'The finished report travels back and appears in the browser' },
     { name: 'Recap', dur: 5, desc: 'The whole pipeline in one view: upload, debug, interpret, report' },
@@ -890,7 +890,7 @@ const Packets: React.FC<{ T: number; K: Cues }> = ({ T, K }) => {
                     }}
                 >
                     <FlowIcon name="rotate" size={24} color={C.blue} style={{ transform: `rotate(${(T * 160) % 360}deg)` }} />
-                    <span style={{ font: `700 26px ${FONT}`, color: C.ink }}>Checking every 10 seconds — analyzing… {pollPct}%</span>
+                    <span style={{ font: `700 26px ${FONT}`, color: C.ink }}>Checking every few seconds — analyzing… {pollPct}%</span>
                 </div>
             ) : null}
         </>
@@ -984,7 +984,7 @@ export function captionItems(K: Cues): CaptionItem[] {
         { at: K.Debugging + 3.2, text: 'The dump waits its turn in a short queue…' },
         { at: K.Debugging + 7.5, text: '…then the debugger opens it, pulling Microsoft’s official reference data to decode what it sees.' },
         { at: K.Debugging + 12.5, text: 'It reconstructs the crash and names the component that most likely caused it.' },
-        { at: K.Progress + 0.5, text: 'Meanwhile your browser checks in every ten seconds. Most dumps finish within a few minutes.' },
+        { at: K.Progress + 0.5, text: 'Meanwhile your browser checks in every few seconds. Most dumps finish within a few minutes.' },
         { at: K.AI + 0.5, text: 'The debugger’s output is accurate but dense — so it goes to an AI interpreter.' },
         { at: K.AI + 5.5, text: 'The AI turns the raw output into a plain-English report anyone can act on.' },
         { at: K.Report + 0.5, text: 'The finished report travels back to your browser.' },

@@ -25,6 +25,20 @@ test('the upload route runs the cap gate after the session and before the limite
   assert.equal(submitter && text(submitter.value), 'windbgUploadSubmitter', 'the gate counts the upload route\'s own submitter');
 });
 
+// #437: a browser polls every 2 s at first. Those requests have their own limit; counted against
+// the general one as well, they would lock an address out of uploads, sessions and AI reports.
+test('WinDBG polls and downloads count only against their own limit (#437)', () => {
+  const skip = topLevelInit('apiLimiter').arguments[0].properties.find(p => p.key.name === 'skip').value;
+  const skips = new Function(`return ${text(skip)}`)();
+  for (const path of ['/api/windbg/status', '/api/windbg/download']) {
+    assert.equal(skips({ path }), true, path);
+    assert.equal(routeMiddleware('get', path)[0], 'windbgPollLimiter', `${path} must have its own limit`);
+  }
+  for (const path of ['/api/windbg/upload', '/api/windbg/status/', '/api/auth/session']) {
+    assert.equal(skips({ path }), false, path);
+  }
+});
+
 // #336: an unconfirmed outcome has no result; it must answer the 409 hold
 // before anything reads submitted.result (that threw: a retryable 500).
 test('/api/analyze answers an unconfirmed submit with the held 409 before reading the result (#336, #355)', () => {
@@ -51,4 +65,28 @@ test('/api/analyze answers an unconfirmed submit with the held 409 before readin
   const body = text(unconfirmed.consequent);
   assert.ok(body.includes(`res.set(${name}.headers)`), body);
   assert.ok(body.includes(`return res.status(${name}.status).json(${name}.body)`), body);
+});
+
+// #437: the browser's status route reads only status fields, so it polls
+// without the result. The download route and the /api/analyze resolver (one
+// GET for status and analysis) read the result from the same answer.
+test('only the browser status route polls WinDBG with statusOnly (#437)', () => {
+  const statusOnly = root => find(root, node => node.type === 'CallExpression' && node.callee.name === 'getWinDbgJob')
+    .map(({ node }) => node.arguments[0].properties.some(p => p.key.name === 'statusOnly' && p.value.value === true));
+  const handler = path => routes('get').find(entry => entry.path === path).call.arguments.at(-1);
+  assert.deepEqual(statusOnly(handler('/api/windbg/status')), [true]);
+  assert.deepEqual(statusOnly(handler('/api/windbg/download')), [false]);
+  assert.deepEqual(statusOnly(topLevelInit('externalJobResolver')), [false]);
+});
+
+// #440: a job may outlast the deadline, so a resubmission of its dump must be
+// handed the running job for as long as its uid answers polls.
+test('the /api/analyze reuse entry lasts as long as the job uid (#440)', () => {
+  const option = (init, name) => {
+    const prop = topLevelInit(init)?.arguments[0].properties.find(p => p.key.name === name);
+    return prop && text(prop.value);
+  };
+  const uidLifetime = option('externalJobCodec', 'maxAgeMs');
+  assert.ok(uidLifetime);
+  assert.equal(option('submitExternalDump', 'ttlMs'), uidLifetime);
 });

@@ -103,17 +103,78 @@ test('a cached WinDBG analysis completes without touching the upstream', async (
   assert.equal(calls.reports, 1);
 });
 
-test('running upstream jobs stay processing until the deadline, then fail', async () => {
+test('a job the upstream still has queued or running stays processing past the deadline, then completes (#440)', async () => {
   let clock = Date.now();
   const codec = createExternalJobCodec({ secret: SECRET });
   const job = codec.parse(codec.issue(JOB, clock));
-  const { resolver } = harness({ now: () => clock });
+  let upstream = { status: 'queued' };
+  const { resolver } = harness({ upstream: async () => upstream, now: () => clock });
 
   assert.deepEqual(await resolver.resolve(job), { status: 'processing' });
   clock += 16 * 60 * 1000;
-  const late = await resolver.resolve(job);
-  assert.equal(late.status, 'failed');
-  assert.match(late.error, /valid Windows crash dump/);
+  assert.deepEqual(await resolver.resolve(job), { status: 'processing' });
+  upstream = { status: 'running' };
+  clock += 60 * 60 * 1000;
+  assert.deepEqual(await resolver.resolve(job), { status: 'processing' });
+  upstream = { status: 'done', result: 'kd> !analyze -v' };
+  assert.equal((await resolver.resolve(job)).status, 'completed');
+});
+
+test('an upstream that cannot be reached fails the job only past the deadline (#440)', async () => {
+  let clock = Date.now();
+  const codec = createExternalJobCodec({ secret: SECRET });
+  const job = codec.parse(codec.issue(JOB, clock));
+  const { resolver } = harness({ upstream: async () => { throw new TypeError('fetch failed'); }, now: () => clock });
+  await assert.rejects(resolver.resolve(job), /fetch failed/);
+  clock += 16 * 60 * 1000;
+  assert.equal((await resolver.resolve(job)).status, 'failed');
+});
+
+test('one failed check of a job older than the deadline does not fail it (#440)', async () => {
+  let clock = Date.now();
+  const codec = createExternalJobCodec({ secret: SECRET });
+  const job = codec.parse(codec.issue(JOB, clock));
+  let reachable = true;
+  const { resolver } = harness({
+    upstream: async () => { if (!reachable) throw new TypeError('fetch failed'); return { status: 'running' }; },
+    now: () => clock
+  });
+  const poll = async (minutes, up) => { clock += minutes * 60 * 1000; reachable = up; return resolver.resolve(job); };
+
+  await assert.rejects(poll(16, false), /fetch failed/);
+  assert.deepEqual(await poll(1, true), { status: 'processing' });
+  // The next outage starts from zero.
+  await assert.rejects(poll(14, false), /fetch failed/);
+  await assert.rejects(poll(14, false), /fetch failed/);
+  assert.equal((await poll(1, false)).status, 'failed');
+});
+
+test('only a failure caused by the dump asks for a valid dump (#440)', async () => {
+  const codec = createExternalJobCodec({ secret: SECRET });
+  const errorFor = async (upstream, job = JOB, age = 0) => {
+    const { resolver } = harness({ upstream });
+    return (await resolver.resolve(codec.parse(codec.issue(job, Date.now() - age)))).error;
+  };
+  for (const error_category of ['cdb', 'upload']) {
+    assert.match(await errorFor(async () => ({ status: 'broken', error_category })), /valid Windows crash dump/, error_category);
+  }
+  const unreachable = async () => { throw new TypeError('fetch failed'); };
+  let clock = Date.now();
+  const down = harness({ upstream: unreachable, now: () => clock }).resolver;
+  const downJob = codec.parse(codec.issue(JOB, clock));
+  await assert.rejects(down.resolve(downJob), /fetch failed/);
+  clock += 16 * 60 * 1000;
+  for (const [label, error] of [
+    ['worker', await errorFor(async () => ({ status: 'broken', error_category: 'worker' }))],
+    ['no category', await errorFor(async () => ({ status: 'broken' }))],
+    ['job gone', await errorFor(async () => { throw Object.assign(new Error('not found'), { upstreamStatus: 404 }); })],
+    ['no analysis text', await errorFor(async () => ({ status: 'done', result: '' }))],
+    ['unreachable', (await down.resolve(downJob)).error],
+    ['cache entry gone', await errorFor(unreachable, { ...JOB, upstreamJobId: undefined }, 16 * 60 * 1000)]
+  ]) {
+    assert.match(error, /again later/, label);
+    assert.doesNotMatch(error, /dump|valid/i, label);
+  }
 });
 
 test('completed upstream jobs cache the analysis, record stats once, and share one resolution', async () => {
@@ -424,9 +485,9 @@ test('failures a fresh submission can fix call onFailed; the old uid still answe
   }
 
   let clock = Date.now();
-  const stuck = failingHarness({ upstream: async () => ({ status: 'running' }), now: () => clock });
+  const stuck = failingHarness({ upstream: async () => { throw new TypeError('fetch failed'); }, now: () => clock });
   const job = codec.parse(codec.issue(JOB, clock));
-  assert.equal((await stuck.resolver.resolve(job)).status, 'processing');
+  await assert.rejects(stuck.resolver.resolve(job), /fetch failed/);
   clock += 16 * 60 * 1000;
   assert.equal((await stuck.resolver.resolve(job)).status, 'failed');
   assert.deepEqual(stuck.failedCalls, [[JOB.upstreamJobId, 'deadline_exceeded']]);

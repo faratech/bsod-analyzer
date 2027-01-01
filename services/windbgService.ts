@@ -15,8 +15,11 @@ import { sha256Hex } from '../shared/hash.js';
 // The upstream API allows MAX_JOB_DURATION=360s per job on top of unbounded
 // queue wait, so a 5-minute budget used to abandon jobs that were still going
 // to complete successfully (and cache their results).
-const POLL_INTERVAL_MS = 10000; // Poll every 10 seconds (was 3s, increased to reduce load)
-const MAX_POLL_ATTEMPTS = 60; // Max 10 minutes of polling (60 * 10s = 600s), then fallback to local analysis
+const POLL_INTERVAL_MS = 10000;
+// Most jobs finish within a minute, so the first polls come faster (#437).
+const FAST_POLL_INTERVAL_MS = 2000;
+const FAST_POLL_WINDOW_MS = 40000;
+const POLL_BUDGET_MS = 600000; // 10 minutes of polling, then fallback to local analysis
 // The upload is bounded by inactivity, not by a total timer (#234): a large
 // dump on a slow uplink may take minutes to send, which is fine while bytes keep
 // moving. Once the body is sent, the server still buffers it and submits it to
@@ -207,6 +210,39 @@ export function getFileHandle(hash: string | undefined): string | undefined {
 function handleQuery(hash: string): string {
     const handle = fileHandles.get(hash);
     return handle ? `&h=${encodeURIComponent(handle)}` : '';
+}
+
+function requestJobStatus(uid: string, signal: AbortSignal): Promise<Response> {
+    // Cache-busting timestamp to prevent browser/CDN caching
+    return fetch(`/api/windbg/status?uid=${encodeURIComponent(uid)}${handleQuery(uid)}&_t=${Date.now()}`, {
+        credentials: 'include',
+        cache: 'no-store',
+        signal
+    });
+}
+
+// Hashes of files whose accepted job this page has not seen finish or fail: a
+// run that was cancelled, ran out of time or lost the connection leaves the job
+// running upstream, and uploading the file again would queue a second one.
+const unfinishedJobs = new Set<string>();
+
+// The uid of such a job for `file`, or null when the file has to be uploaded:
+// none is known, it failed meanwhile, or the server refuses it (another
+// session, expired handle, job gone).
+async function findUnfinishedJob(file: File, signal: AbortSignal): Promise<string | null> {
+    if (unfinishedJobs.size === 0) return null;
+    const uid = await generateFileHash(file);
+    if (!unfinishedJobs.has(uid)) return null;
+    try {
+        const response = await requestJobStatus(uid, signal);
+        if (TRANSIENT_HTTP_STATUSES.has(response.status)) return uid;
+        const result: WinDBGStatusResponse | null = response.ok ? await response.json() : null;
+        if (result?.success && result.data?.status !== 'failed') return uid;
+    } catch {
+        return uid; // a network blip or a cancel: the poll loop handles both
+    }
+    unfinishedJobs.delete(uid);
+    return null;
 }
 
 // Resolves after `ms`, or as soon as `signal` aborts (callers then check it).
@@ -653,12 +689,21 @@ export async function analyzeWithWinDBG(
 
     const analysisPromise = (async (): Promise<WinDBGAnalysisResult> => {
     try {
-        // Stage 1: Upload
-        onProgress?.('uploading', `Uploading ${file.name} to WinDBG server...`);
+        // Stage 1: Upload, unless an earlier run's job for this file still runs
         let uploadResult: WinDBGUploadResponse | null = null;
+        const unfinishedUid = await findUnfinishedJob(file, runSignal);
+        if (unfinishedUid) {
+            console.log('[WinDBG] Resuming the job already accepted for this file');
+            uploadResult = {
+                success: true,
+                data: { uid: unfinishedUid, filename: file.name, size: file.size, status: 'pending', total_pending: 0 }
+            };
+        } else {
+            onProgress?.('uploading', `Uploading ${file.name} to WinDBG server...`);
+        }
         let busyRetries = 0;
         let retryableRetries = 0;
-        for (;;) {
+        while (!uploadResult) {
             try {
                 uploadResult = await uploadToWinDBG(file, onUploadProgress, runSignal);
                 break;
@@ -725,6 +770,7 @@ export async function analyzeWithWinDBG(
         }
 
         const uid = uploadResult.data.uid;
+        unfinishedJobs.add(uid);
 
         // Stage 2: Poll for completion
         // Same rule as the poll loop: 0 or a missing position means unknown (#271).
@@ -735,12 +781,14 @@ export async function analyzeWithWinDBG(
 
         let lastStatus = 'pending';
         let statusResult: WinDBGStatusResponse | null = null;
+        const pollStartedAt = Date.now();
+        const polledMs = () => Date.now() - pollStartedAt;
         let attempts = 0;
         let authRefreshes = 0;
         const MAX_AUTH_REFRESHES = 2; // hard cap that never replenishes
         let consecutiveFailures = 0;
 
-        while (attempts < MAX_POLL_ATTEMPTS) {
+        while (polledMs() < POLL_BUDGET_MS) {
             attempts++;
             if (timedOut) {
                 throw new Error('WinDBG analysis timed out - stopping background polling');
@@ -751,17 +799,11 @@ export async function analyzeWithWinDBG(
             if (runSignal.aborted) {
                 throw createCancelledError();
             }
-            console.log(`[WinDBG] Polling attempt ${attempts}/${MAX_POLL_ATTEMPTS}...`);
+            console.log(`[WinDBG] Polling attempt ${attempts}...`);
 
-            // Add cache-busting timestamp to prevent browser/CDN caching
-            const cacheBuster = Date.now();
             let response: Response;
             try {
-                response = await fetch(`/api/windbg/status?uid=${encodeURIComponent(uid)}${handleQuery(uid)}&_t=${cacheBuster}`, {
-                    credentials: 'include',
-                    cache: 'no-store',
-                    signal: runSignal
-                });
+                response = await requestJobStatus(uid, runSignal);
             } catch (error) {
                 if (runSignal.aborted) throw createCancelledError();
                 // Network blip: the upstream job keeps running, so poll again.
@@ -815,7 +857,7 @@ export async function analyzeWithWinDBG(
                     onProgress?.('processing', 'WinDBG is analyzing your dump file...');
                 } else if (result.data.status === 'pending') {
                     const queuePos = result.data.queue_position;
-                    const elapsed = attempts * 10;
+                    const elapsed = Math.round(polledMs() / 1000);
                     if (queuePos !== undefined && queuePos > 0) {
                         onProgress?.('queued', `Queued for analysis (position ${queuePos}) — ${elapsed}s elapsed`);
                     } else {
@@ -831,6 +873,7 @@ export async function analyzeWithWinDBG(
             }
 
             if (result.data?.status === 'failed') {
+                unfinishedJobs.delete(uid);
                 const failure = new Error(
                     result.data.error_message || 'Analysis failed on server'
                 ) as Error & { errorCategory?: string };
@@ -838,11 +881,11 @@ export async function analyzeWithWinDBG(
                 throw failure;
             }
 
-            await sleep(POLL_INTERVAL_MS, runSignal);
+            await sleep(polledMs() < FAST_POLL_WINDOW_MS ? FAST_POLL_INTERVAL_MS : POLL_INTERVAL_MS, runSignal);
         }
 
         if (!statusResult) {
-            throw new Error(`WinDBG analysis timed out after ${Math.round(MAX_POLL_ATTEMPTS * POLL_INTERVAL_MS / 60000)} minutes - falling back to local analysis`);
+            throw new Error(`WinDBG analysis timed out after ${Math.round(POLL_BUDGET_MS / 60000)} minutes - falling back to local analysis`);
         }
 
         // Stage 3: Download the analysis
@@ -853,7 +896,10 @@ export async function analyzeWithWinDBG(
             throw createCancelledError();
         }
         onProgress?.('downloading', 'Downloading WinDBG analysis...');
-        const downloadedAnalysis = await downloadAnalysis(uid, runSignal);
+        const downloadedAnalysis = await downloadAnalysis(uid, runSignal).finally(() => {
+            // Over either way, unless this run was stopped during the download.
+            if (!runSignal.aborted) unfinishedJobs.delete(uid);
+        });
 
         onProgress?.('complete', 'WinDBG analysis complete');
 

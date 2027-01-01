@@ -1,4 +1,4 @@
-import { extractFullAnalyzeOutput, stackCallSite } from './windbgApiClient.js';
+import { extractFaultAddress, extractFullAnalyzeOutput, stackCallSite } from './windbgApiClient.js';
 import { extractWinDbgWindowsVersion } from './windowsVersion.js';
 
 function stringValue(value) {
@@ -54,6 +54,13 @@ function isResolvedCallStack(callStack) {
     && callStack.some(frame => frame && stringValue(frame.module) && frame.module !== 'unknown');
 }
 
+// The name of a stop code WinDBG printed without one.
+const UNNAMED_BUG_CHECK = 'UNKNOWN';
+
+function bugCheckNumber(code) {
+  return Number.parseInt((stringValue(code) || '').replace(/^0x/i, ''), 16) || 0;
+}
+
 function mapStructuredSignalToReport(structured, options = {}) {
   if (!structured || typeof structured !== 'object' || Array.isArray(structured)) return {};
 
@@ -78,10 +85,10 @@ function mapStructuredSignalToReport(structured, options = {}) {
   const bugName = stringValue(bugcheck.name);
   const parameters = normalizeBugCheckParameterValues(bugcheck.parameters);
   if (bugCode || bugName || parameters.length > 0) {
-    const numericBugCode = Number.parseInt((bugCode || '').replace(/^0x/i, ''), 16) || 0;
+    const numericBugCode = bugCheckNumber(bugCode);
     result.bugCheck = {
       code: bugCode || 'Unknown',
-      name: bugName || 'UNKNOWN',
+      name: bugName || UNNAMED_BUG_CHECK,
       parameters: parameters.map((value, index) => {
         let meaning;
         if (typeof options.explainBugCheckParameter === 'function') {
@@ -247,11 +254,10 @@ function parseWinDbgOutput(output) {
     result.imageBuild = compactWindowsBuild(result.imageVersion);
   }
 
-  const faultAddress = output.match(/TRAP_FRAME:.*Rip\s*=\s*([0-9a-fA-F`]+)/i)
-    || output.match(/FAULTING_IP:\s*\S+\s*([0-9a-fA-F`]+)/i)
-    || output.match(/READ_ADDRESS:\s*([0-9a-fA-F`]+)/i)
-    || output.match(/WRITE_ADDRESS:\s*([0-9a-fA-F`]+)/i);
-  setString(result, 'faultAddress', faultAddress?.[1]);
+  setString(result, 'faultAddress', output.match(/TRAP_FRAME:.*Rip\s*=\s*([0-9a-fA-F`]+)/i)?.[1]
+    || output.match(/FAULTING_IP:\s*\S+\s*([0-9a-fA-F`]+)/i)?.[1]
+    || extractFaultAddress(output, /READ_ADDRESS:/i)
+    || extractFaultAddress(output, /WRITE_ADDRESS:/i));
 
   const systemInfo = {};
   setString(systemInfo, 'processName', output.match(/PROCESS_NAME:[ \t]*(\S[^\r\n]*)/i)?.[1].trim());
@@ -288,6 +294,12 @@ function mergeReportWithWinDbgFields(report, structuredFields = {}, parsedFields
   };
   if (Object.keys(systemInfo).length > 0) merged.systemInfo = systemInfo;
   else delete merged.systemInfo;
+  // The report may name a stop code WinDBG left unnamed, if it is the same one.
+  const reportName = stringValue(report?.bugCheck?.name);
+  if (reportName && merged.bugCheck?.name === UNNAMED_BUG_CHECK
+      && bugCheckNumber(merged.bugCheck.code) === bugCheckNumber(report.bugCheck.code)) {
+    merged.bugCheck = { ...merged.bugCheck, name: reportName };
+  }
   // The parsed STACK_TEXT replaces the structured stack only when it actually
   // resolved frames; an empty or all-`unknown` parse keeps the better stack.
   if (Array.isArray(parsedFields?.callStack) && !isResolvedCallStack(parsedFields.callStack)) {

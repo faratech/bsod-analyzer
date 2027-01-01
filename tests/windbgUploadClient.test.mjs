@@ -7,6 +7,7 @@ import { rolldown } from 'rolldown';
 // Browser-side WinDBG upload leg (services/windbgService.ts).
 const root = path.dirname(path.dirname(new URL(import.meta.url).pathname));
 
+let pages = 0;
 async function loadModule(relativePath) {
   const bundle = await rolldown({
     input: path.join(root, relativePath),
@@ -28,7 +29,9 @@ async function loadModule(relativePath) {
   });
   const { output } = await bundle.generate({ format: 'esm' });
   const encoded = Buffer.from(output[0].code, 'utf8').toString('base64');
-  return import(`data:text/javascript;base64,${encoded}#${relativePath}`);
+  // A new URL is a new module instance: each test is its own page, without the
+  // jobs an earlier test left unfinished.
+  return import(`data:text/javascript;base64,${encoded}#${relativePath}-${++pages}`);
 }
 
 function installBrowserStubs(t) {

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { assertScalesLinearly } from './helpers/linearTime.mjs';
 import {
   extractFullAnalyzeOutput,
   extractRelevantWinDbgSignal,
@@ -183,6 +184,23 @@ test('WinDBG status poll retries every Cloudflare origin-not-reached status (#33
   assert.equal(calls, 3);
 });
 
+test('a status-only poll asks for the job without its result, on every attempt; other reads do not (#437)', async () => {
+  const urls = [];
+  const answers = [502, 200, 200];
+  const fetchImpl = async url => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ job_id: 'WF-1', status: 'running' }), { status: answers.shift() });
+  };
+  const job = await getWinDbgJob({ baseUrl: 'https://x', apiKey: 'k', jobId: 'WF-1', statusOnly: true, fetchImpl });
+  assert.equal(job.status, 'running');
+  await getWinDbgJob({ baseUrl: 'https://x', apiKey: 'k', jobId: 'WF-1', fetchImpl });
+  assert.deepEqual(urls, [
+    'https://x/api/v1/jobs/WF-1?view=status',
+    'https://x/api/v1/jobs/WF-1?view=status',
+    'https://x/api/v1/jobs/WF-1'
+  ]);
+});
+
 test('WinDBG submit can disable retries for a non-idempotent durable handoff', async () => {
   let calls = 0;
   const fetchImpl = async () => {
@@ -252,6 +270,49 @@ test('WinDBG analysis extraction preserves stdout and command sections', () => {
       }
     }
   }), '===== analyze =====\n!analyze output\n\n===== lm =====\nmodule output');
+});
+
+// A kernel and a user-mode result as the server stores them: stdout is the
+// whole debugger output and the sections are cut from it, without headers.
+const BANNER = title => [
+  '*'.repeat(79), `*${' '.repeat(77)}*`, `*                        ${title.padEnd(53)}*`, `*${' '.repeat(77)}*`, '*'.repeat(79)
+].join('\n');
+const resultFromSections = sections => ({
+  stdout: `Loading Dump File [mini.dmp]\n${Object.values(sections).map(text => `${text}\n\n`).join('')}quit:\n`,
+  stderr: '',
+  sections
+});
+const fullResult = title => resultFromSections({
+  STEP_01_vertarget: 'Windows 10 Kernel Version 26100 MP (16 procs) Free x64',
+  STEP_02_analyze_v: `${BANNER(title)}\n\n${ANALYZE_V}\n\nFAILURE_ID_HASH:  {9a3c1f2e}\n\nFollowup:     MachineOwner\n---------`,
+  STEP_03_kv: 'Child-SP          RetAddr\nffff8a0c`5c2f6f48 nt!KeBugCheckEx',
+  STEP_04_lmv: 'start             end                 module name\nfffff800`9f800000 fffff800`a0800000   nt'
+});
+
+test('sections that stdout already contains are not repeated in the analysis text (#438)', () => {
+  const result = fullResult('Bugcheck Analysis');
+  assert.equal(extractWinDbgAnalysisText({ result }), result.stdout);
+  // CRLF on one side only is still the same text.
+  const crlf = { ...result, sections: { STEP_03_kv: result.sections.STEP_03_kv.replace(/\n/g, '\r\n') } };
+  assert.equal(extractWinDbgAnalysisText({ result: crlf }), result.stdout);
+});
+
+test('a section that stdout lacks is still appended: truncated, pruned or missing stdout (#438)', () => {
+  const result = fullResult('Bugcheck Analysis');
+  const { STEP_03_kv: kv, STEP_04_lmv: lmv } = result.sections;
+  const cut = result.stdout.slice(0, result.stdout.indexOf(kv) + 20);
+  assert.equal(extractWinDbgAnalysisText({ result: { ...result, stdout: cut } }),
+    `${cut}\n\n===== STEP_03_kv =====\n${kv}\n\n===== STEP_04_lmv =====\n${lmv}`);
+  const all = Object.entries(result.sections).map(([name, text]) => `===== ${name} =====\n${text}`).join('\n\n');
+  assert.equal(extractWinDbgAnalysisText({ result: { ...result, stdout: '[raw output removed]' } }), `[raw output removed]\n\n${all}`);
+  assert.equal(extractWinDbgAnalysisText({ result: { ...result, stdout: '' } }), all);
+});
+
+test('the report still shows only the !analyze -v output when the sections are not repeated (#438)', () => {
+  for (const title of ['Bugcheck Analysis', 'Exception Analysis']) {
+    const result = fullResult(title);
+    assert.equal(extractFullAnalyzeOutput(extractWinDbgAnalysisText({ result })), result.sections.STEP_02_analyze_v, title);
+  }
 });
 
 test('WinDBG full analyze output extracts complete !analyze -v section', () => {
@@ -601,48 +662,130 @@ test('server ai_signal kv-style stack frames are normalised to the call site', (
   ]);
 });
 
-test('server ai_signal is merged over the local extraction so client-only keys survive', async () => {
+test('a well-formed server ai_signal is used alone: a key it leaves out is not filled in locally', async () => {
   const { readFile } = await import('node:fs/promises');
-  // Real WinDbg-API job result (C# CrashSignalBuilder ai_signal + sections + parsed).
   const result = JSON.parse(await readFile(new URL('./fixtures/windbgJobResultD1.json', import.meta.url), 'utf8'));
-  result.sections.STEP_03_analyze_v += [
-    '',
-    'STACK_COMMAND:  .cxr; .ecxr ; kb',
-    '',
-    'FAILURE_ID_HASH:  {9a3c1f2e-0000-4d2b-8c6a-1234567890ab}',
-    '',
-    '    Key  : Analysis.CPU.mSec',
-    '    Value: 1234'
-  ].join('\n');
+  result.sections.STEP_03_analyze_v += '\n\nFAILURE_ID_HASH:  {9a3c1f2e-0000-4d2b-8c6a-1234567890ab}';
   result.ai_signal.bugcheck.name = 'SERVER_NAME_WINS';
-  result.ai_signal.crash.processName = 'ServerProcess';
 
   const signal = extractRelevantWinDbgSignal({ result });
+  const { stackFrames: serverFrames, ...server } = result.ai_signal;
+  const { stackFrames, ...rest } = signal;
+  assert.deepEqual(rest, server);
+  assert.equal(stackFrames.length, serverFrames.length);
 
-  // Server values win where both sides have them.
-  assert.equal(signal.bugcheck.code, '0xD1');
-  assert.equal(signal.bugcheck.name, 'SERVER_NAME_WINS');
-  assert.deepEqual(signal.bugcheck.parameters, ['10', '2', '0', 'fffff8036b1a1234']);
-  assert.equal(signal.crash.processName, 'ServerProcess');
-  assert.equal(signal.crash.failureBucketId, 'AV_nvlddmkm!unknown_function');
-  assert.equal(signal.stackFrames.length, 3);
-  assert.equal(signal.target.os_version, 'Windows 10 Kernel Version 22621');
+  // Without the server's signal the local extraction still builds those keys.
+  delete result.ai_signal;
+  const local = extractRelevantWinDbgSignal({ result });
+  assert.equal(local.crash.failureHash, '{9a3c1f2e-0000-4d2b-8c6a-1234567890ab}');
+  assert.equal(local.crash.readAddress, '0000000000000010');
+  assert.match(local.bugcheck.description, /pageable \(or completely invalid\) address/);
+  assert.deepEqual(local.blackboxes, ['BLACKBOXNTFS']);
+  assert.equal(local.notableModules.find(module => module.name === 'nvlddmkm')?.details?.fileVersion, '31.0.15.5222');
+});
 
-  // Keys the server signal omits come from the local extraction.
-  assert.match(signal.bugcheck.description, /pageable \(or completely invalid\) address/);
-  assert.deepEqual(signal.bugcheck.keyValues, { 'Analysis.CPU.mSec': '1234' });
-  assert.equal(signal.crash.readAddress, '0000000000000010');
-  assert.equal(signal.crash.stackCommand, '.cxr; .ecxr ; kb');
-  assert.equal(signal.crash.failureHash, '{9a3c1f2e-0000-4d2b-8c6a-1234567890ab}');
-  assert.deepEqual(signal.blackboxes, ['BLACKBOXNTFS']);
-  const nvlddmkm = signal.notableModules.find(module => module.name === 'nvlddmkm');
-  assert.equal(nvlddmkm?.details?.fileVersion, '31.0.15.5222');
+test('a server ai_signal that holds nothing but its schema falls back to the local extraction', () => {
+  const signal = extractRelevantWinDbgSignal({
+    result: { ai_signal: { schema: 'windbg_crash_signal_v1', crash: {} }, sections: { STEP_04_analyze_v: ANALYZE_V } }
+  });
+  assert.equal(signal.bugcheck.code, '0xA');
+});
 
-  const pkg = extractWinDbgAnalysisPackage({ result });
-  assert.match(pkg.analysisSignalText, /notableModules/);
+test('inline frames stay marked in the server signal and in the local extraction', () => {
+  const frames = [{ symbol: 'drv!Inlined+0x1', inline: true }, { sp: 'ffff8a0c`5c2f6f48', symbol: 'drv!Caller+0x2', inline: false }];
+  const expected = [{ symbol: 'drv!Inlined+0x1', inline: true }, { sp: 'ffff8a0c`5c2f6f48', symbol: 'drv!Caller+0x2' }];
+  const server = { schema: 'windbg_crash_signal_v1', bugcheck: { code: '0xD1' }, stackFrames: frames };
+  assert.deepEqual(extractRelevantWinDbgSignal({ result: { ai_signal: server } }).stackFrames, expected);
+  assert.deepEqual(extractRelevantWinDbgSignal({ result: { parsed: { stack_frames: frames } } }).stackFrames, expected);
+});
+
+test('the local read/write address skips what the debugger printed before it', () => {
+  // On minidumps cdb first says what it could not read, then prints the
+  // address alone on the last line of the block.
+  const noise = 'Unable to get NonPagedPoolStart\nUnable to get PagedPoolEnd\nunable to get nt!MmSpecialPagesInUse\n';
+  for (const [block, expected] of [
+    [`fffff8008dbc54d8: Unable to get MiVisibleState\n${noise} 0000000000000010 \n`, '0000000000000010'],
+    ['Unable to get MmSystemRangeStart\nGetUlongPtrFromAddress: unable to read from fffff80002f0a300\n 0000000000000028 \n', '0000000000000028'],
+    [' 0000000000000010 \r\n', '0000000000000010'],
+    ['\n 0000000000000010\n', '0000000000000010'],
+    [' fffff8a0`00001000 Paged pool\n', 'fffff8a0`00001000 Paged pool'],
+    [`fffff8008dbc54d8: Unable to get MiVisibleState\n${noise}`, undefined]
+  ]) {
+    for (const [label, key] of [['READ_ADDRESS', 'readAddress'], ['WRITE_ADDRESS', 'writeAddress']]) {
+      const { crash } = analyzeSignal(`BUGCHECK_CODE:  a\n\n${label}: ${block}\nPROCESS_NAME:  System\n\n0000000000000999\n`);
+      assert.equal(crash[key], expected, `${label}: ${block}`);
+    }
+  }
 });
 
 test('the WinDBG signal keeps a process name with spaces', () => {
   const signal = extractRelevantWinDbgSignal({ result: { stdout: '', sections: { STEP_04_analyze_v: 'BUGCHECK_CODE:  a\nPROCESS_NAME:  Rainbow Six.exe\nMODULE_NAME: nt' } } });
   assert.equal(signal.crash.processName, 'Rainbow Six.exe');
+});
+
+// ── Key/value and lmv field patterns: linear time, same captures ──────────────
+
+const analyzeSignal = analyze => extractRelevantWinDbgSignal({ result: { sections: { STEP_04_analyze_v: analyze } } });
+const moduleSignal = fieldLines => extractRelevantWinDbgSignal({
+  result: {
+    sections: { STEP_04_analyze_v: 'MODULE_NAME: nt\n', STEP_09_lmv: `fffff800\`9f800000 fffff800\`a0800000   nt       (pdb symbols)\n${fieldLines}` },
+    parsed: { modules: [{ name: 'nt' }] }
+  }
+});
+
+test('key/value and lmv field parsing stays linear on long whitespace runs and repeated keys', () => {
+  const run = (scale, char = ' ') => char.repeat(8_000 * scale);
+  for (const [label, makeInput] of [
+    ['whitespace after Key', scale => `Key  : ${run(scale)}x`],
+    ['whitespace inside a key', scale => `Key  : Analysis.A${run(scale)}x`],
+    ['line breaks after a key', scale => `Key  : Analysis.A\n${run(scale, '\n')}x`],
+    ['whitespace after Value', scale => `Key  : Analysis.A\n    Value: ${run(scale)}x\nrest`],
+    ['line breaks after a value', scale => `Key  : Analysis.A\n    Value: 1\n${run(scale)}x`],
+    ['many keys on one line', scale => 'Key : '.repeat(4_000 * scale)],
+    ['line breaks after Failure.Hash', scale => `Failure.Hash${run(scale, '\n')}x`]
+  ]) assertScalesLinearly(label, analyzeSignal, makeInput);
+  assertScalesLinearly('whitespace inside an lmv field', moduleSignal, scale => `    Image name: a${run(scale)}b`);
+});
+
+test('key/value parsing captures what the previous pattern captured', () => {
+  const previous = text => {
+    const entries = {};
+    for (const [, key, value] of text.matchAll(/Key\s+:\s+(.+?)\n\s+Value:\s+(.+?)(?=\n\s*\n|\n\s*Key\s+:|$)/g)) {
+      if (/^(Analysis|Bugcheck|Dump\.Attributes|Failure)\./.test(key.trim()) && value.trim()) entries[key.trim()] = value.trim();
+    }
+    return Object.keys(entries).length > 0 ? entries : undefined;
+  };
+  const key = ['    Key  : Analysis.CPU.mSec', 'Key: Analysis.NoSpace', '    Key  : Failure.Bucket   ', '  Key :\n    Analysis.NextLine', 'note Key  : Dump.Attributes.AsUlong', '    Key  : Bugcheck.Code.KiBugCheckData'];
+  const value = ['\n    Value: 1234', '\n    Value: AV_nt!Foo bar   ', '\n\n    Value: 0x1', '\n    Value: ', '\n    Value:   ', '\nValue: unindented', '\n    Value:\n    0xd1', '\n    other: 1', ''];
+  const end = ['\n\n', '\n', '\n   \n', '\nBUGCHECK_CODE:  d1\n'];
+  let matched = 0;
+  for (const k1 of key) for (const v1 of value) for (const e1 of end) for (const k2 of key) for (const v2 of value) for (const e2 of ['', '\n\nrest\n']) {
+    const text = `${k1}${v1}${e1}${k2}${v2}${e2}`;
+    const expected = previous(text);
+    if (expected) matched++;
+    assert.deepEqual(analyzeSignal(text).bugcheck?.keyValues, expected, JSON.stringify(text));
+  }
+  assert.ok(matched > 1000, `${matched} inputs with entries`);
+});
+
+test('lmv fields and the failure hash keep their captures', () => {
+  const details = moduleSignal([
+    '    Image path: \\SystemRoot\\system32\\ntkrnlmp.exe  ',
+    '    Image name:   ntkrnlmp.exe\r',
+    '    File version:     10.0.26100.8246',
+    '    CompanyName:      Microsoft   Corporation\t',
+    '    ProductName:     ',
+    '    Timestamp:        Tue Oct  6 01:02:03 2026 (ABCDEF01)',
+    '    Unknown:          x'
+  ].join('\n')).notableModules[0].details;
+  assert.deepEqual(details, {
+    imagePath: '\\SystemRoot\\system32\\ntkrnlmp.exe',
+    imageName: 'ntkrnlmp.exe',
+    fileVersion: '10.0.26100.8246',
+    companyname: 'Microsoft   Corporation',
+    timestamp: 'Tue Oct  6 01:02:03 2026 (ABCDEF01)'
+  });
+  for (const gap of ['\n    ', '  \n\n  ', '\n']) {
+    assert.equal(analyzeSignal(`    Key  : Failure.Hash${gap}Value: {9a3c1f2e}\n`).crash.failureHash, '{9a3c1f2e}', JSON.stringify(gap));
+  }
 });

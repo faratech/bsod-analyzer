@@ -14,8 +14,9 @@ up before the layer it depends on has reached a terminal decision.
 
 | Layer | Constant | Where | Value |
 |-------|----------|-------|-------|
-| Browser | `POLL_INTERVAL_MS` | `services/windbgService.ts` | 10s |
-| Browser | `MAX_POLL_ATTEMPTS` | `services/windbgService.ts` | 60 → **600s** poll budget |
+| Browser | `FAST_POLL_INTERVAL_MS` / `FAST_POLL_WINDOW_MS` | `services/windbgService.ts` | 2s between status polls for the first 40s |
+| Browser | `POLL_INTERVAL_MS` | `services/windbgService.ts` | 10s after that, and after every failed poll |
+| Browser | `POLL_BUDGET_MS` | `services/windbgService.ts` | **600s** poll budget, by the clock |
 | Browser | `WINDBG_TOTAL_TIMEOUT_MS` | `services/windbgService.ts` | **660s** hard cap on polling + download, armed when the upload answers |
 | Browser | `uploadPhaseBudgetMs(size)` | `services/windbgService.ts` | upload-phase hard cap: 660s + file size at `MIN_UPLOAD_BYTES_PER_SECOND` (32 KiB/s) |
 | Browser | `UPLOAD_INACTIVITY_TIMEOUT_MS` | `services/windbgService.ts` | 60s without upload progress |
@@ -44,7 +45,11 @@ What remains: queue wait upstream counts against the 600s poll budget. A job tha
 more than about 180s in the WinDbg-API queue before cdb starts can still be abandoned
 before the server's 420s terminal decision, and the browser falls back to local analysis.
 The analysis cache is off (`redis.cfg` = `disabled`), so a re-upload of the same file
-submits a new job rather than picking up the finished one.
+submits a new job rather than picking up the finished one. Within one page the browser avoids
+that re-upload: it remembers (in memory, by file hash) the jobs it has not seen finish or fail,
+and a retry after a cancel, the poll ceiling or an outage polls that job again with a new budget.
+It uploads the file again when the job failed meanwhile or the status route refuses it (new
+session, expired handle, job gone).
 
 ## Options considered
 
@@ -57,8 +62,20 @@ submits a new job rather than picking up the finished one.
   abandoning it.
 
 In both cases the invariant is: **browser budget ≥ server terminal time + one poll interval +
-download time**, and `WINDBG_POLL_TIMEOUT_MS` (per status call) stays well under
-`POLL_INTERVAL_MS` so a slow status call fails fast and the next poll retries with fresh state.
+download time**. Polls never overlap: the next one is scheduled after the previous answer, so a
+slow status call (at most `WINDBG_POLL_TIMEOUT_MS`) delays polling and counts against the budget.
+
+## Status poll volume (issue #437)
+
+One analysis makes at most 76 status polls (21 in the first 40s, then one every 10s) plus at most
+3 download attempts, all counted by `windbgPollLimiter` (`WINDBG_POLL_RATE_LIMIT_MAX`, 600 per
+address per 15 minutes) and not by the general limit of 500 for the other `/api/` routes. A browser runs two analyses at once, so long jobs stay near 250 in a
+window. Jobs of about 40s cost about 22 requests each, so an address reaches the limit at about 27 of
+them in 15 minutes; a refused poll (429) is retried after 10s, three times, before the browser
+falls back to local analysis.
+
+The site's status route asks WinDbg-API for `GET /jobs/{id}?view=status` (the same JSON without
+`result`); older WinDbg-API versions ignore the parameter and send the whole job.
 
 ## Already implemented (this change set)
 
@@ -185,6 +202,11 @@ and upstream job, so all uids for one job share one resolution, one AI report an
 corpus row. The entry is dropped when the job ends with a degraded report (issue #256)
 or fails in a way a new submission may fix (issue #329, `isResubmittableFailure` in
 `server/externalJobs.js`): the upstream job failed for any category but `cdb` or `upload` (the
-dump itself), the status poll got a permanent 4xx, the deadline passed, the completed job had no
-analysis text, or a cache-hit job lost its cache entry. Pollers of the failed uid still get
-`failed`; the next resubmission starts a new upstream job.
+dump itself), the status poll got a permanent 4xx, the upstream was unreachable for the whole
+deadline (`EXTERNAL_JOB_DEADLINE_SECONDS`, 15 minutes, counted from the first failed check), the completed job had no analysis text, or a
+cache-hit job lost its cache entry. Pollers of the failed uid still get `failed`; the next
+resubmission starts a new upstream job.
+
+The deadline does not end a job the upstream still reports as queued or running (issue #440): it
+answers `processing` for as long as its uid is valid (`EXTERNAL_JOB_TTL_SECONDS`, 2 hours), and the
+reuse entry lasts as long, so a resubmission on the same instance gets that job, not a second one.
