@@ -238,6 +238,13 @@ test('WinDBG analysis extraction preserves stdout and command sections', () => {
 
   assert.equal(extractWinDbgAnalysisText({
     result: {
+      stdout: 'raw cdb output\n\n===== analyze =====\nsection output',
+      sections: { analyze: 'section output' }
+    }
+  }), 'raw cdb output\n\n===== analyze =====\nsection output');
+
+  assert.equal(extractWinDbgAnalysisText({
+    result: {
       stdout: 'raw cdb output',
       STEP_10_drivers: 'driver command output',
       STEP_11_vm: ['vm line 1', 'vm line 2']
