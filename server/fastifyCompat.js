@@ -299,25 +299,45 @@ function readRequestBody(req, limitBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let drained = 0;
     let done = false;
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      chunks.length = 0; // release buffered bytes; stop accumulating
+      reject(err);
+    };
     req.on('data', chunk => {
+      if (done) {
+        // Draining the remainder of an already-rejected body instead of
+        // destroying the socket lets the error middleware deliver a
+        // structured 413 response, but the drain is bounded: a client that
+        // keeps sending is cut off (issue #470).
+        drained += chunk.length;
+        if (drained > limitBytes) req.destroy();
+        return;
+      }
       size += chunk.length;
-      if (size > limitBytes && !done) {
-        done = true;
-        chunks.length = 0; // release buffered bytes; stop accumulating
+      if (size > limitBytes) {
         const err = new Error('request entity too large');
         err.type = 'entity.too.large';
         err.status = 413;
-        // Drain the remainder instead of destroying the socket so the error
-        // middleware can deliver a structured 413 response.
-        req.resume();
-        reject(err);
+        fail(err);
         return;
       }
-      if (!done) chunks.push(chunk);
+      chunks.push(chunk);
     });
-    req.on('end', () => { if (!done) resolve(Buffer.concat(chunks).toString('utf8')); });
-    req.on('error', err => { if (!done) reject(err); });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', err => fail(err));
+    // A client that disconnects mid-body must not leave the promise pending.
+    req.on('close', () => fail(Object.assign(
+      new Error('request aborted'),
+      { type: 'entity.aborted', status: 400 }
+    )));
   });
 }
 
