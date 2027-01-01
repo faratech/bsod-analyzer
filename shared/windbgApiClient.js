@@ -875,12 +875,12 @@ function stepSortOrder(key) {
   return match ? Number.parseInt(match[1], 10) : Number.MAX_SAFE_INTEGER;
 }
 
-function collectSectionOutputBlocks(sections) {
+function collectSectionOutputBlocks(sections, existingOutput = '') {
   if (!sections || typeof sections !== 'object') return [];
   return Object.entries(sections)
     .sort(([a], [b]) => stepSortOrder(a) - stepSortOrder(b) || a.localeCompare(b))
     .map(([name, value]) => formattedOutputBlock(name, value))
-    .filter(Boolean);
+    .filter((block) => block && !existingOutput.includes(block));
 }
 
 function extractWinDbgAnalysisText(job) {
@@ -909,7 +909,7 @@ function extractWinDbgAnalysisText(job) {
       ? Object.keys(result.sections)
       : []
   );
-  blocks.push(...collectSectionOutputBlocks(result.sections));
+  blocks.push(...collectSectionOutputBlocks(result.sections, result.stdout || ''));
 
   const topLevelStepBlocks = Object.entries(result)
     .filter(([name]) => /^STEP_\d+_/.test(name) && !sectionKeys.has(name))
