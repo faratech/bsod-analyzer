@@ -272,6 +272,49 @@ test('WinDBG analysis extraction preserves stdout and command sections', () => {
   }), '===== analyze =====\n!analyze output\n\n===== lm =====\nmodule output');
 });
 
+// A kernel and a user-mode result as the server stores them: stdout is the
+// whole debugger output and the sections are cut from it, without headers.
+const BANNER = title => [
+  '*'.repeat(79), `*${' '.repeat(77)}*`, `*                        ${title.padEnd(53)}*`, `*${' '.repeat(77)}*`, '*'.repeat(79)
+].join('\n');
+const resultFromSections = sections => ({
+  stdout: `Loading Dump File [mini.dmp]\n${Object.values(sections).map(text => `${text}\n\n`).join('')}quit:\n`,
+  stderr: '',
+  sections
+});
+const fullResult = title => resultFromSections({
+  STEP_01_vertarget: 'Windows 10 Kernel Version 26100 MP (16 procs) Free x64',
+  STEP_02_analyze_v: `${BANNER(title)}\n\n${ANALYZE_V}\n\nFAILURE_ID_HASH:  {9a3c1f2e}\n\nFollowup:     MachineOwner\n---------`,
+  STEP_03_kv: 'Child-SP          RetAddr\nffff8a0c`5c2f6f48 nt!KeBugCheckEx',
+  STEP_04_lmv: 'start             end                 module name\nfffff800`9f800000 fffff800`a0800000   nt'
+});
+
+test('sections that stdout already contains are not repeated in the analysis text (#438)', () => {
+  const result = fullResult('Bugcheck Analysis');
+  assert.equal(extractWinDbgAnalysisText({ result }), result.stdout);
+  // CRLF on one side only is still the same text.
+  const crlf = { ...result, sections: { STEP_03_kv: result.sections.STEP_03_kv.replace(/\n/g, '\r\n') } };
+  assert.equal(extractWinDbgAnalysisText({ result: crlf }), result.stdout);
+});
+
+test('a section that stdout lacks is still appended: truncated, pruned or missing stdout (#438)', () => {
+  const result = fullResult('Bugcheck Analysis');
+  const { STEP_03_kv: kv, STEP_04_lmv: lmv } = result.sections;
+  const cut = result.stdout.slice(0, result.stdout.indexOf(kv) + 20);
+  assert.equal(extractWinDbgAnalysisText({ result: { ...result, stdout: cut } }),
+    `${cut}\n\n===== STEP_03_kv =====\n${kv}\n\n===== STEP_04_lmv =====\n${lmv}`);
+  const all = Object.entries(result.sections).map(([name, text]) => `===== ${name} =====\n${text}`).join('\n\n');
+  assert.equal(extractWinDbgAnalysisText({ result: { ...result, stdout: '[raw output removed]' } }), `[raw output removed]\n\n${all}`);
+  assert.equal(extractWinDbgAnalysisText({ result: { ...result, stdout: '' } }), all);
+});
+
+test('the report still shows only the !analyze -v output when the sections are not repeated (#438)', () => {
+  for (const title of ['Bugcheck Analysis', 'Exception Analysis']) {
+    const result = fullResult(title);
+    assert.equal(extractFullAnalyzeOutput(extractWinDbgAnalysisText({ result })), result.sections.STEP_02_analyze_v, title);
+  }
+});
+
 test('WinDBG full analyze output extracts complete !analyze -v section', () => {
   const output = [
     'banner text',

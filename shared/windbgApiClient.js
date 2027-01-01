@@ -458,13 +458,17 @@ function extractFullAnalyzeOutput(output) {
     if (body) return body;
   }
 
-  const bugcheckIdx = text.indexOf('Bugcheck Analysis');
-  if (bugcheckIdx < 0) return '';
-  const bannerStart = text.lastIndexOf('\n***', bugcheckIdx);
-  const start = bannerStart >= 0 ? bannerStart + 1 : bugcheckIdx;
+  // Plain stdout has no section headers: !analyze -v runs from its banner to
+  // the Followup line (and the rule under it).
+  const titleIdx = text.search(/(?:Bugcheck|Exception) Analysis/);
+  if (titleIdx < 0) return '';
+  const bannerStart = text.lastIndexOf('\n***', titleIdx);
+  const start = bannerStart >= 0 ? bannerStart + 1 : titleIdx;
+  const followup = /\nFollowup:.*(?:\n-+(?=\n|$))?/.exec(text.slice(titleIdx));
   const endCandidates = [
-    text.indexOf('\nquit:', bugcheckIdx),
-    text.indexOf('\n===== ', bugcheckIdx + 'Bugcheck Analysis'.length)
+    followup ? titleIdx + followup.index + followup[0].length : -1,
+    text.indexOf('\nquit:', titleIdx),
+    text.indexOf('\n===== ', titleIdx)
   ].filter(index => index > start);
   const end = endCandidates.length > 0 ? Math.min(...endCandidates) : text.length;
   return text.slice(start, end).trim();
@@ -865,12 +869,14 @@ function extractWinDbgAnalysisPackage(job) {
   };
 }
 
-function formattedOutputBlock(name, value) {
+// null when there is no text, or when `stdout` already contains it.
+function formattedOutputBlock(name, value, stdout = '') {
   const text = typeof value === 'string'
     ? value
     : Array.isArray(value) ? value.join('\n') : '';
   const trimmed = text.trim();
-  return trimmed ? `===== ${name} =====\n${trimmed}` : null;
+  if (!trimmed || stdout.includes(trimmed.replace(/\r\n/g, '\n'))) return null;
+  return `===== ${name} =====\n${trimmed}`;
 }
 
 function stepSortOrder(key) {
@@ -878,11 +884,11 @@ function stepSortOrder(key) {
   return match ? Number.parseInt(match[1], 10) : Number.MAX_SAFE_INTEGER;
 }
 
-function collectSectionOutputBlocks(sections) {
+function collectSectionOutputBlocks(sections, stdout) {
   if (!sections || typeof sections !== 'object') return [];
   return Object.entries(sections)
     .sort(([a], [b]) => stepSortOrder(a) - stepSortOrder(b) || a.localeCompare(b))
-    .map(([name, value]) => formattedOutputBlock(name, value))
+    .map(([name, value]) => formattedOutputBlock(name, value, stdout))
     .filter(Boolean);
 }
 
@@ -898,9 +904,13 @@ function extractWinDbgAnalysisText(job) {
 
   const result = coerceResultObject(raw);
   const blocks = [];
+  let stdout = '';
 
+  // The server cuts the sections from stdout, so normally none is added below;
+  // they are when stdout is missing, truncated or pruned (#438).
   if (typeof result.stdout === 'string' && result.stdout.trim()) {
     blocks.push(result.stdout);
+    stdout = result.stdout.replace(/\r\n/g, '\n');
   }
 
   if (typeof result.stderr === 'string' && result.stderr.trim()) {
@@ -912,12 +922,12 @@ function extractWinDbgAnalysisText(job) {
       ? Object.keys(result.sections)
       : []
   );
-  blocks.push(...collectSectionOutputBlocks(result.sections));
+  blocks.push(...collectSectionOutputBlocks(result.sections, stdout));
 
   const topLevelStepBlocks = Object.entries(result)
     .filter(([name]) => /^STEP_\d+_/.test(name) && !sectionKeys.has(name))
     .sort(([a], [b]) => stepSortOrder(a) - stepSortOrder(b) || a.localeCompare(b))
-    .map(([name, value]) => formattedOutputBlock(name, value))
+    .map(([name, value]) => formattedOutputBlock(name, value, stdout))
     .filter(Boolean);
   blocks.push(...topLevelStepBlocks);
 
