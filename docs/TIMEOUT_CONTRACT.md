@@ -69,7 +69,7 @@ slow status call (at most `WINDBG_POLL_TIMEOUT_MS`) delays polling and counts ag
 
 One analysis makes at most 76 status polls (21 in the first 40s, then one every 10s) plus at most
 3 download attempts, all counted by `windbgPollLimiter` (`WINDBG_POLL_RATE_LIMIT_MAX`, 600 per
-address per 15 minutes). A browser runs two analyses at once, so long jobs stay near 250 in a
+address per 15 minutes) and not by the general limit of 500 for the other `/api/` routes. A browser runs two analyses at once, so long jobs stay near 250 in a
 window. Jobs of about 40s cost about 22 requests each, so an address reaches the limit at about 27 of
 them in 15 minutes; a refused poll (429) is retried after 10s, three times, before the browser
 falls back to local analysis.
@@ -202,8 +202,8 @@ and upstream job, so all uids for one job share one resolution, one AI report an
 corpus row. The entry is dropped when the job ends with a degraded report (issue #256)
 or fails in a way a new submission may fix (issue #329, `isResubmittableFailure` in
 `server/externalJobs.js`): the upstream job failed for any category but `cdb` or `upload` (the
-dump itself), the status poll got a permanent 4xx, the upstream was unreachable past the deadline
-(`EXTERNAL_JOB_DEADLINE_SECONDS`, 15 minutes), the completed job had no analysis text, or a
+dump itself), the status poll got a permanent 4xx, the upstream was unreachable for the whole
+deadline (`EXTERNAL_JOB_DEADLINE_SECONDS`, 15 minutes, counted from the first failed check), the completed job had no analysis text, or a
 cache-hit job lost its cache entry. Pollers of the failed uid still get `failed`; the next
 resubmission starts a new upstream job.
 

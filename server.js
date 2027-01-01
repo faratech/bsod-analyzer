@@ -1303,8 +1303,11 @@ const apiLimiter = makeLimiter({
   name: 'api',
   skip: (req) => {
     // Skip rate limiting for health check and public stats endpoints
-    // (both get dedicated limiters or no limiter by design).
+    // (both get dedicated limiters or no limiter by design), and for the
+    // polls of a running analysis, which have windbgPollLimiter (#437).
     return req.path === '/health' ||
+      req.path === '/api/windbg/status' ||
+      req.path === '/api/windbg/download' ||
       req.path === '/api/stats' ||
       req.path === '/api/stats/insight' ||
       /^\/api\/analyze\/status\/[^/]+\/?$/.test(req.path);

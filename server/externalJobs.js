@@ -274,6 +274,8 @@ export function createExternalJobResolver({
   // that throws, or a degraded one whose memo expired, sends a later poll back
   // through the upstream fetch.
   const recorded = new Map(); // jobKey -> expiresAt
+  // Jobs whose last upstream check failed: jobKey -> when the outage began.
+  const unreachableSince = new Map();
   const jobKey = job => `${job.fileHash}\u0000${job.upstreamJobId || ''}`;
 
   function completed(job, report, relatedThreads = []) {
@@ -342,9 +344,13 @@ export function createExternalJobResolver({
     let upstream;
     try {
       upstream = await getUpstreamJob(job.upstreamJobId);
+      unreachableSince.delete(jobKey(job));
     } catch (error) {
       if (isPermanentUpstreamError(error)) return failed(job, 'permanent_upstream_error', error.message);
-      if (now() - job.acceptedAt >= deadlineMs) return failed(job, 'deadline_exceeded', error.message);
+      // The age of the job says nothing here: it may have run fine until now (#440).
+      const since = unreachableSince.get(jobKey(job)) ?? now();
+      unreachableSince.set(jobKey(job), since);
+      if (now() - since >= deadlineMs) return failed(job, 'deadline_exceeded', error.message);
       throw error; // transient: the client's next poll retries
     }
 
@@ -409,6 +415,9 @@ export function createExternalJobResolver({
     }
     for (const [key, expiresAt] of recorded) {
       if (expiresAt <= at) recorded.delete(key);
+    }
+    for (const [key, since] of unreachableSince) {
+      if (since + Math.max(resultTtlMs, deadlineMs) <= at) unreachableSince.delete(key);
     }
   }
 

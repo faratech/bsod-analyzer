@@ -25,6 +25,20 @@ test('the upload route runs the cap gate after the session and before the limite
   assert.equal(submitter && text(submitter.value), 'windbgUploadSubmitter', 'the gate counts the upload route\'s own submitter');
 });
 
+// #437: a browser polls every 2 s at first. Those requests have their own limit; counted against
+// the general one as well, they would lock an address out of uploads, sessions and AI reports.
+test('WinDBG polls and downloads count only against their own limit (#437)', () => {
+  const skip = topLevelInit('apiLimiter').arguments[0].properties.find(p => p.key.name === 'skip').value;
+  const skips = new Function(`return ${text(skip)}`)();
+  for (const path of ['/api/windbg/status', '/api/windbg/download']) {
+    assert.equal(skips({ path }), true, path);
+    assert.equal(routeMiddleware('get', path)[0], 'windbgPollLimiter', `${path} must have its own limit`);
+  }
+  for (const path of ['/api/windbg/upload', '/api/windbg/status/', '/api/auth/session']) {
+    assert.equal(skips({ path }), false, path);
+  }
+});
+
 // #336: an unconfirmed outcome has no result; it must answer the 409 hold
 // before anything reads submitted.result (that threw: a retryable 500).
 test('/api/analyze answers an unconfirmed submit with the held 409 before reading the result (#336, #355)', () => {

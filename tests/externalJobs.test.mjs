@@ -130,6 +130,25 @@ test('an upstream that cannot be reached fails the job only past the deadline (#
   assert.equal((await resolver.resolve(job)).status, 'failed');
 });
 
+test('one failed check of a job older than the deadline does not fail it (#440)', async () => {
+  let clock = Date.now();
+  const codec = createExternalJobCodec({ secret: SECRET });
+  const job = codec.parse(codec.issue(JOB, clock));
+  let reachable = true;
+  const { resolver } = harness({
+    upstream: async () => { if (!reachable) throw new TypeError('fetch failed'); return { status: 'running' }; },
+    now: () => clock
+  });
+  const poll = async (minutes, up) => { clock += minutes * 60 * 1000; reachable = up; return resolver.resolve(job); };
+
+  await assert.rejects(poll(16, false), /fetch failed/);
+  assert.deepEqual(await poll(1, true), { status: 'processing' });
+  // The next outage starts from zero.
+  await assert.rejects(poll(14, false), /fetch failed/);
+  await assert.rejects(poll(14, false), /fetch failed/);
+  assert.equal((await poll(1, false)).status, 'failed');
+});
+
 test('only a failure caused by the dump asks for a valid dump (#440)', async () => {
   const codec = createExternalJobCodec({ secret: SECRET });
   const errorFor = async (upstream, job = JOB, age = 0) => {
@@ -140,12 +159,17 @@ test('only a failure caused by the dump asks for a valid dump (#440)', async () 
     assert.match(await errorFor(async () => ({ status: 'broken', error_category })), /valid Windows crash dump/, error_category);
   }
   const unreachable = async () => { throw new TypeError('fetch failed'); };
+  let clock = Date.now();
+  const down = harness({ upstream: unreachable, now: () => clock }).resolver;
+  const downJob = codec.parse(codec.issue(JOB, clock));
+  await assert.rejects(down.resolve(downJob), /fetch failed/);
+  clock += 16 * 60 * 1000;
   for (const [label, error] of [
     ['worker', await errorFor(async () => ({ status: 'broken', error_category: 'worker' }))],
     ['no category', await errorFor(async () => ({ status: 'broken' }))],
     ['job gone', await errorFor(async () => { throw Object.assign(new Error('not found'), { upstreamStatus: 404 }); })],
     ['no analysis text', await errorFor(async () => ({ status: 'done', result: '' }))],
-    ['unreachable', await errorFor(unreachable, JOB, 16 * 60 * 1000)],
+    ['unreachable', (await down.resolve(downJob)).error],
     ['cache entry gone', await errorFor(unreachable, { ...JOB, upstreamJobId: undefined }, 16 * 60 * 1000)]
   ]) {
     assert.match(error, /again later/, label);
